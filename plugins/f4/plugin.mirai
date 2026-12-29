@@ -1,1 +1,1 @@
-{"name": "f4", "version": "0.1.0", "dependencies": [], "parts": ["Runtime"]}
+{"name": "f4", "version": "0.1.0", "dependencies": ["physics"], "parts": ["Runtime"]}

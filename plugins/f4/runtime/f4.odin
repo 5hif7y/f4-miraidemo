@@ -2,6 +2,8 @@ package f4
 
 import "core:fmt"
 import "mirai:core"
+import "mirai:host"
+import render "mirai:engine/render"
 import "mirai:std/base"
 import port "project:plugins/f4/runtime/port"
 
@@ -10,17 +12,52 @@ F4_Game :: struct {
 	folder: [260]u8 `mirai:"text"`,
 }
 
+@(component,shared)
+F4_Cell_Target :: struct {
+	cell_edid: [64]u8 `mirai:"text"`, // e.g. "SanctuaryExt" or "Vault111Cryo"
+	radius:    i32,                   // exterior cell radius around target (default 1 => 3x3)
+}
+
 @(storage,life="world_host")
 F4_Cache :: struct {
-	initialized: bool,
-	missing:     bool,
-	folder:      string,
-	vfs:         port.VFS,
-	strings:     port.Strings_Table,
-	esm:         port.Form_Store,
+	initialized:   bool,
+	missing:       bool,
+	folder:        string,
+	vfs:           port.VFS,
+	strings:       port.Strings_Table,
+	esm:           port.Form_Store,
+	// World streaming & GPU asset caches
+	world_ready:   bool,
+	origin_fo4:    [3]f32,
+	world_id:      u32,
+	center_gx:     i32,
+	center_gy:     i32,
+	active_cells:  [dynamic]u32,
+	pending_refs:  [dynamic]u32, // indices into esm.refs waiting to spawn
+	pending_lands: [dynamic]u32, // indices into esm.lands waiting to build
+	spawned_ents:  [dynamic]core.Entity,
+	tex_ids:       map[string]base.Asset_Id,
+	mat_ids:       map[string]base.Asset_Id,
+	mesh_ids:      map[string]base.Asset_Id,
+	fallback_mat:  base.Asset_Id,
+	terrain_mat:     base.Asset_Id,
+	meshes_built:    i32,
+	refs_spawned:    i32,
+	lands_built:     i32,
+	colliders_built: i32,
 }
 
 f4_cache_free :: proc(cache: ^F4_Cache) {
+	delete(cache.active_cells)
+	delete(cache.pending_refs)
+	delete(cache.pending_lands)
+	delete(cache.spawned_ents)
+	for k, _ in cache.tex_ids {delete(k)}
+	delete(cache.tex_ids)
+	for k, _ in cache.mat_ids {delete(k)}
+	delete(cache.mat_ids)
+	for k, _ in cache.mesh_ids {delete(k)}
+	delete(cache.mesh_ids)
 	port.esm_destroy(&cache.esm)
 	port.strings_destroy(&cache.strings)
 	port.vfs_destroy(&cache.vfs)
@@ -30,20 +67,29 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 
 @(component,shared)
 F4_Status :: struct {
-	ready:        bool,
-	missing:      bool,
+	ready:         bool,
+	missing:       bool,
 	archive_count: i32,
 	record_count:  i32,
 	cell_count:    i32,
 	ref_count:     i32,
-	message:      [96]u8 `mirai:"text"`,
+	meshes_built:  i32,
+	refs_spawned:  i32,
+	lands_built:   i32,
+	message:       [96]u8 `mirai:"text"`,
 }
 
 @(step="fixed")
 f4_bootstrap :: proc(
 	game_cfg: core.Ref(F4_Game),
+	app: ^host.App,
 	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	commands: core.Commands,
 	statuses: ^core.Table(F4_Status),
+	targets: ^core.Table(F4_Cell_Target, .Read),
+	cameras: ^core.Table(render.Camera, .Read),
+	suns: ^core.Table(render.Sun, .Read),
 	time: core.Time,
 ) {
 	if time.resimulating {return}
@@ -54,9 +100,14 @@ f4_bootstrap :: proc(
 		if game_cfg.ptr != nil {
 			configured = base.text_get(game_cfg.ptr.folder[:])
 		}
+		if configured == "" && app != nil && app.root != "" {
+			local := fmt.tprintf("%s/%s", app.root, port.GAME_FOLDER_NAME)
+			if port.install_valid(local) {configured = local}
+		}
 		found := port.install_find(configured)
 		if found == "" {
 			cache.missing = true
+			fmt.println("[f4] Fallout 4 install not found (set F4_GAME, F4_Game.folder, or link 'Fallout 4/' in project root)")
 		} else {
 			cache.folder = found
 			if vfs, vok := port.vfs_init(found); vok {
@@ -68,7 +119,12 @@ f4_bootstrap :: proc(
 			if esm, eok := port.esm_load_file(esm_path); eok {
 				cache.esm = esm
 			}
+			fmt.printfln("[f4] mounted %s: %d BA2s, %d ESM records, assets=%v", found, len(cache.vfs.archives), len(cache.esm.records), assets != nil)
 		}
+	}
+
+	if !cache.missing && len(cache.esm.records) > 0 && assets != nil {
+		f4_world_tick(cache, assets, commands, targets, cameras, suns)
 	}
 
 	for &status in core.writable(statuses) {
@@ -78,10 +134,13 @@ f4_bootstrap :: proc(
 		status.record_count = i32(len(cache.esm.records))
 		status.cell_count = i32(len(cache.esm.cells))
 		status.ref_count = i32(len(cache.esm.refs))
+		status.meshes_built = cache.meshes_built
+		status.refs_spawned = cache.refs_spawned
+		status.lands_built = cache.lands_built
 		if cache.missing {
 			base.text_set(status.message[:], "Fallout 4 install not found (set F4_Game.folder or F4_GAME)")
 		} else if status.ready {
-			base.text_set(status.message[:], "Fallout 4 data mounted read-only")
+			base.text_set(status.message[:], "Fallout 4 world streaming active")
 		}
 	}
 }

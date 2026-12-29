@@ -88,7 +88,7 @@ strings_load_from_vfs :: proc(
 	langs := [?]string{lang, "en", "es", "esmx", "fr", "de", "it", "ptbr", "ru", "ja"}
 	chosen := ""
 	for l in langs {
-		probe := fmt.tprintf("strings/%s_%s.strings", plugin_stem, l)
+		probe := fmt.tprintf("strings/%s_%s.%s", plugin_stem, l, "strings")
 		if vfs_has(vfs, probe) {
 			chosen = l
 			break

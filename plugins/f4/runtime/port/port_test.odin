@@ -2,6 +2,7 @@ package f4_port
 
 import "core:encoding/endian"
 import "core:fmt"
+import "core:strings"
 import "core:testing"
 
 @(test)
@@ -160,5 +161,73 @@ test_real_fallout4_install_read_only :: proc(t: ^testing.T) {
 	fmt.printfln(
 		"f4_port real FO4 OK: %d BA2 archives (%d files), %d strings, %d ESM records, %d cells, %d refs, %d lands",
 		len(vfs.archives), len(vfs.index), str_count, len(store.records), len(store.cells), len(store.refs), len(store.lands),
+	)
+
+	// 5. Parse real BGSM/BGEM materials from BA2.
+	bgsm_ok, bgsm_with_diff := 0, 0
+	for path, _ in vfs.index {
+		if !strings.has_suffix(path, ".bgsm") {continue}
+		raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+		if !rok {continue}
+		mat, mok := material_parse(raw)
+		if mok {
+			bgsm_ok += 1
+			if mat.diffuse_tex != "" {bgsm_with_diff += 1}
+			material_destroy(&mat)
+		}
+		if bgsm_ok >= 50 {break}
+	}
+	testing.expect(t, bgsm_ok >= 50, "expected >=50 real BGSM materials parsed")
+	testing.expect(t, bgsm_with_diff > 10, "expected real BGSM diffuse textures")
+
+	// 6. Decode real DDS textures (BC1, BC3, BC5, BC7) to RGBA8 with mip cap.
+	dds_ok := 0
+	fmt_hits: [DDS_Format]int
+	for path, _ in vfs.index {
+		if !strings.has_suffix(path, ".dds") {continue}
+		raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+		if !rok {continue}
+		hdr, hok := dds_parse_header(raw)
+		if !hok {continue}
+		if fmt_hits[hdr.format] >= 4 {continue}
+		px, w, h, _, dok := dds_decode_rgba8(raw, max_dim = 128)
+		if dok {
+			defer delete(px)
+			testing.expect(t, w > 0 && w <= 128 && h > 0 && h <= 128, "mip cap respected")
+			testing.expect_value(t, len(px), w * h * 4)
+			fmt_hits[hdr.format] += 1
+			dds_ok += 1
+		}
+		if dds_ok >= 16 {break}
+	}
+	testing.expect(t, dds_ok >= 12, "expected >=12 real DDS textures decoded")
+
+	// 7. Parse real Fallout 4 NIF static meshes from BA2.
+	nif_ok, nif_shapes, nif_tris, nif_with_mat := 0, 0, 0, 0
+	for path, _ in vfs.index {
+		if !strings.has_suffix(path, ".nif") {continue}
+		if !strings.has_prefix(path, "meshes/architecture/") && !strings.has_prefix(path, "meshes/setdressing/") {continue}
+		raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+		if !rok {continue}
+		mdl, mok := nif_parse(raw)
+		if mok {
+			nif_ok += 1
+			nif_shapes += len(mdl.shapes)
+			for s in mdl.shapes {
+				nif_tris += len(s.indices) / 3
+				if s.material_path != "" || s.diffuse_tex != "" {nif_with_mat += 1}
+			}
+			nif_destroy(&mdl)
+		}
+		if nif_ok >= 50 {break}
+	}
+	testing.expect(t, nif_ok >= 40, "expected >=40 real NIF meshes parsed")
+	testing.expect(t, nif_tris > 1000, "expected real triangles from NIFs")
+	testing.expect(t, nif_with_mat > 10, "expected NIF shapes with BGSM or texture set")
+
+	fmt.printfln(
+		"f4_port assets OK: %d BGSM (%d diff), %d DDS (BC1=%d BC3=%d BC5=%d BC7=%d), %d NIF (%d shapes, %d tris, %d w/mat)",
+		bgsm_ok, bgsm_with_diff, dds_ok, fmt_hits[.BC1], fmt_hits[.BC3], fmt_hits[.BC5], fmt_hits[.BC7],
+		nif_ok, nif_shapes, nif_tris, nif_with_mat,
 	)
 }

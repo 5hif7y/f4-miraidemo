@@ -1,0 +1,597 @@
+package f4
+
+import "core:fmt"
+import "core:math"
+import "core:math/linalg"
+import "core:strings"
+import ctime "core:time"
+import "mirai:asset"
+import "mirai:core"
+import render "mirai:engine/render"
+import "mirai:host"
+import "mirai:std/base"
+import mg "mirai:std/geom"
+import mm "mirai:std/math"
+import phys "plugins:physics/runtime"
+import port "project:plugins/f4/runtime/port"
+
+// 1 Fallout 4 world unit ≈ 1/70 meter (~1.42857 cm).
+FO4_TO_METERS :: f32(1.0 / 70.0)
+FO4_CELL_UNITS :: f32(4096.0)
+FO4_LAND_STEP_UNITS :: f32(128.0) // 4096 / 32
+
+MAX_NEW_MESHES_PER_TICK :: 1
+MAX_SPAWN_REFS_PER_TICK :: 32
+MAX_LANDS_PER_TICK :: 1
+MAX_MESH_COLLIDERS :: 512
+STREAM_TIME_BUDGET :: 4 * ctime.Millisecond
+TEXTURE_MAX_DIM :: 128
+
+@(private="file")
+wants_mesh_collider :: proc(norm_path: string) -> bool {
+	if strings.contains(norm_path, "/grass/") ||
+		strings.contains(norm_path, "/plants/") ||
+		strings.contains(norm_path, "/foliage/") ||
+		strings.contains(norm_path, "/fx/") ||
+		strings.contains(norm_path, "/decal") ||
+		strings.contains(norm_path, "/markers/") ||
+		strings.contains(norm_path, "/effects/") {
+		return false
+	}
+	return strings.has_prefix(norm_path, "meshes/architecture/") ||
+		strings.has_prefix(norm_path, "meshes/interiors/") ||
+		strings.has_prefix(norm_path, "meshes/landscape/")
+}
+
+@(private="file")
+fo4_to_mirai_pos :: #force_inline proc(p, origin: [3]f32) -> [3]f32 {
+	d := (p - origin) * FO4_TO_METERS
+	return {d.x, d.z, -d.y}
+}
+
+@(private="file")
+fo4_to_mirai_vec :: #force_inline proc(v: [3]f32) -> [3]f32 {
+	return {v.x, v.z, -v.y}
+}
+
+// Converts Fallout 4 Euler angles (rx, ry, rz in radians, Z-up) into a Mirai Y-up quaternion.
+// Uses basis conjugation M_mirai = P * M_fo4 * P^T where P maps (x,y,z) -> (x,z,-y).
+@(private="file")
+fo4_rot_to_mirai_quat :: proc(rot: [3]f32) -> mm.Quat {
+	cx, sx := math.cos(-rot.x), math.sin(-rot.x)
+	cy, sy := math.cos(-rot.y), math.sin(-rot.y)
+	cz, sz := math.cos(-rot.z), math.sin(-rot.z)
+
+	rx := matrix[3, 3]f32{
+		1, 0, 0,
+		0, cx, -sx,
+		0, sx, cx,
+	}
+	ry := matrix[3, 3]f32{
+		cy, 0, sy,
+		0, 1, 0,
+		-sy, 0, cy,
+	}
+	rz := matrix[3, 3]f32{
+		cz, -sz, 0,
+		sz, cz, 0,
+		0, 0, 1,
+	}
+	m_fo4 := rz * ry * rx
+
+	// P maps FO4 (x, y, z) -> Mirai (x, z, -y)
+	p := matrix[3, 3]f32{
+		1, 0, 0,
+		0, 0, 1,
+		0, -1, 0,
+	}
+	pt := matrix[3, 3]f32{
+		1, 0, 0,
+		0, 0, -1,
+		0, 1, 0,
+	}
+	m_mirai := p * m_fo4 * pt
+	q := linalg.quaternion_from_matrix3_f32(m_mirai)
+	out: mm.Quat
+	out.x, out.y, out.z, out.w = q.x, q.y, q.z, q.w
+	return out
+}
+
+@(private="file")
+ensure_base_materials :: proc(cache: ^F4_Cache, assets: ^host.Assets) {
+	if cache.fallback_mat == {} {
+		info := asset.MATERIAL_DEFAULTS
+		info.base_color = {0.55, 0.54, 0.52}
+		info.roughness = 0.85
+		if id, ok := host.assets_material_generate(assets, info); ok {
+			cache.fallback_mat = id
+		}
+	}
+	if cache.terrain_mat == {} {
+		info := asset.MATERIAL_DEFAULTS
+		info.base_color = {0.28, 0.30, 0.22}
+		info.roughness = 0.95
+		if id, ok := host.assets_material_generate(assets, info); ok {
+			cache.terrain_mat = id
+		}
+	}
+}
+
+@(private="file")
+get_or_load_texture :: proc(cache: ^F4_Cache, assets: ^host.Assets, path: string, srgb: bool) -> base.Asset_Id {
+	if path == "" {return {}}
+	if id, known := cache.tex_ids[path]; known {return id}
+
+	id: base.Asset_Id
+	if raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator); rok {
+		if px, w, h, dds_srgb, dok := port.dds_decode_rgba8(raw, TEXTURE_MAX_DIM, context.temp_allocator); dok {
+			if made, mok := host.assets_texture_generate(assets, px, w, h, srgb || dds_srgb, path); mok {
+				id = made
+			}
+		}
+	}
+	cache.tex_ids[strings.clone(path)] = id
+	return id
+}
+
+@(private="file")
+get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port.NIF_Shape) -> base.Asset_Id {
+	key := shape.material_path
+	if key == "" {key = shape.diffuse_tex}
+	if key == "" {return cache.fallback_mat}
+	if id, known := cache.mat_ids[key]; known {return id != {} ? id : cache.fallback_mat}
+
+	info := asset.MATERIAL_DEFAULTS
+	info.roughness = 0.8
+	diff_path := shape.diffuse_tex
+	nrm_path := shape.normal_tex
+	glow_path := shape.glow_tex
+	alpha_test := shape.alpha_test
+	alpha_blend := shape.alpha_blend
+	alpha_ref := shape.alpha_ref
+	two_sided := shape.two_sided
+
+	parsed_mat: port.Material_Data
+	has_bgsm := false
+	if shape.material_path != "" {
+		if raw, rok := port.vfs_read(&cache.vfs, shape.material_path, context.temp_allocator); rok {
+			if m, mok := port.material_parse(raw, context.temp_allocator); mok {
+				parsed_mat = m
+				has_bgsm = true
+				if m.diffuse_tex != "" {diff_path = m.diffuse_tex}
+				if m.normal_tex != "" {nrm_path = m.normal_tex}
+				if m.glow_tex != "" {glow_path = m.glow_tex}
+				alpha_test = alpha_test || m.alpha_test
+				alpha_blend = alpha_blend || m.alpha_blend
+				if m.alpha_test_ref > 0 {alpha_ref = m.alpha_test_ref}
+				two_sided = two_sided || m.two_sided
+				info.base_color = m.base_color
+				info.roughness = clamp(1.0 - m.smoothness, 0.08, 0.98)
+				if m.alpha > 0 && m.alpha < 1 {info.opacity = m.alpha}
+				if m.emissive && m.emissive_mult > 0 {
+					info.emission = m.emissive_color * m.emissive_mult
+				}
+			}
+		}
+	}
+	_ = parsed_mat
+	_ = has_bgsm
+
+	if tid := get_or_load_texture(cache, assets, diff_path, true); tid != {} {
+		info.maps.base_color.texture = tid
+	}
+	if nid := get_or_load_texture(cache, assets, nrm_path, false); nid != {} {
+		info.maps.normal.texture = nid
+	}
+	if gid := get_or_load_texture(cache, assets, glow_path, true); gid != {} {
+		info.maps.emission.texture = gid
+	}
+
+	info.two_sided = two_sided
+	if alpha_test {
+		info.alpha_mode = .Mask
+		info.alpha_cutoff = alpha_ref > 0 ? f32(alpha_ref) / 255.0 : 0.5
+	} else if alpha_blend {
+		info.alpha_mode = .Blend
+	}
+
+	id := cache.fallback_mat
+	if made, ok := host.assets_material_generate(assets, info); ok {
+		id = made
+	}
+	cache.mat_ids[strings.clone(key)] = id
+	return id
+}
+
+@(private="file")
+get_or_load_nif_mesh :: proc(
+	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	model_path: string,
+	budget_left: ^int,
+) -> (id: base.Asset_Id, ready: bool) {
+	norm := port.normalize_path(model_path, context.temp_allocator)
+	if !strings.has_prefix(norm, "meshes/") {
+		norm = fmt.tprintf("meshes/%s", norm)
+	}
+	if existing, known := cache.mesh_ids[norm]; known {
+		return existing, true
+	}
+	if budget_left^ <= 0 {return {}, false}
+	budget_left^ -= 1
+
+	raw, rok := port.vfs_read(&cache.vfs, norm, context.temp_allocator)
+	if !rok {
+		cache.mesh_ids[strings.clone(norm)] = {}
+		return {}, true
+	}
+
+	mdl, mok := port.nif_parse(raw, context.temp_allocator)
+	if !mok || len(mdl.shapes) == 0 {
+		cache.mesh_ids[strings.clone(norm)] = {}
+		return {}, true
+	}
+
+	// Merge shapes into a single multi-slot Mirai geom.Mesh (capped at MESH_MAX_SLOTS).
+	total_v, total_i := 0, 0
+	for s in mdl.shapes {
+		total_v += len(s.positions)
+		total_i += len(s.indices)
+	}
+	if total_v == 0 || total_i < 3 {
+		cache.mesh_ids[strings.clone(norm)] = {}
+		return {}, true
+	}
+
+	pos := make([]mg.Vec3, total_v, context.temp_allocator)
+	nrm := make([]mg.Vec3, total_v, context.temp_allocator)
+	uvs := make([]mg.Vec2, total_v, context.temp_allocator)
+	idx := make([dynamic]u32, 0, total_i, context.temp_allocator)
+	tri_mats := make([dynamic]u32, 0, total_i / 3, context.temp_allocator)
+
+	slot_mats := make([dynamic]base.Asset_Id, 0, min(len(mdl.shapes), asset.MESH_MAX_SLOTS), context.temp_allocator)
+	v_off := 0
+	for s in mdl.shapes {
+		slot := u32(0)
+		if len(slot_mats) < asset.MESH_MAX_SLOTS {
+			slot = u32(len(slot_mats))
+			append(&slot_mats, get_or_load_material(cache, assets, s))
+		} else {
+			slot = u32(asset.MESH_MAX_SLOTS - 1)
+		}
+
+		for v, vi in s.positions {
+			pos[v_off + vi] = fo4_to_mirai_vec(v) * FO4_TO_METERS
+			nrm[v_off + vi] = fo4_to_mirai_vec(s.normals[vi])
+			uvs[v_off + vi] = s.uvs[vi]
+		}
+		for t := 0; t + 2 < len(s.indices); t += 3 {
+			a := s.indices[t + 0] + u32(v_off)
+			b := s.indices[t + 1] + u32(v_off)
+			c := s.indices[t + 2] + u32(v_off)
+			if a == b || b == c || a == c {continue}
+			e1 := pos[b] - pos[a]
+			e2 := pos[c] - pos[a]
+			if linalg.length2(linalg.cross(e1, e2)) < 1e-10 {continue}
+			append(&idx, a, b, c)
+			append(&tri_mats, slot)
+		}
+		v_off += len(s.positions)
+	}
+	if len(idx) < 3 {
+		cache.mesh_ids[strings.clone(norm)] = {}
+		return {}, true
+	}
+
+	m := mg.Mesh{
+		positions = pos,
+		normals   = nrm,
+		uvs       = uvs,
+		indices   = idx[:],
+		materials = tri_mats[:],
+	}
+	collide := wants_mesh_collider(norm)
+	opts := host.Mesh_Generate_Options{
+		no_lods   = true,
+		collision = collide,
+		label     = norm,
+	}
+	made, ok := host.assets_mesh_generate(assets, m, slot_mats[:], nil, opts)
+	if ok {
+		cache.meshes_built += 1
+	} else {
+		made = {}
+	}
+	cache.mesh_ids[strings.clone(norm)] = made
+	return made, true
+}
+
+@(private="file")
+build_land_chunk :: proc(
+	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	commands: core.Commands,
+	land: port.Land_Info,
+) {
+	cidx, has_cell := cache.esm.cell_by_id[land.cell_id]
+	if !has_cell {return}
+	cell := cache.esm.cells[cidx]
+
+	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
+	heights: [port.LAND_GRID_SIZE * port.LAND_GRID_SIZE]f32
+	if !port.esm_decode_land_heights(&cache.esm, land, &heights, &scratch) {return}
+
+	N :: port.LAND_GRID_SIZE
+	pos := make([]mg.Vec3, N * N, context.temp_allocator)
+	nrm := make([]mg.Vec3, N * N, context.temp_allocator)
+	uvs := make([]mg.Vec2, N * N, context.temp_allocator)
+
+	base_x := f32(cell.grid_x) * FO4_CELL_UNITS
+	base_y := f32(cell.grid_y) * FO4_CELL_UNITS
+
+	for gy in 0 ..< N {
+		for gx in 0 ..< N {
+			vi := gy * N + gx
+			fx := base_x + f32(gx) * FO4_LAND_STEP_UNITS
+			fy := base_y + f32(gy) * FO4_LAND_STEP_UNITS
+			fz := heights[vi]
+			pos[vi] = fo4_to_mirai_pos({fx, fy, fz}, cache.origin_fo4)
+			uvs[vi] = {f32(gx) / f32(N - 1), f32(gy) / f32(N - 1)}
+		}
+	}
+
+	idx := make([]u32, (N - 1) * (N - 1) * 6, context.temp_allocator)
+	k := 0
+	for gy in 0 ..< N - 1 {
+		for gx in 0 ..< N - 1 {
+			i00 := u32(gy * N + gx)
+			i10 := u32(gy * N + gx + 1)
+			i01 := u32((gy + 1) * N + gx)
+			i11 := u32((gy + 1) * N + gx + 1)
+			// Winding adjusted for Mirai Y-up (+Z flipped from -Y)
+			idx[k+0], idx[k+1], idx[k+2] = i00, i10, i11
+			idx[k+3], idx[k+4], idx[k+5] = i00, i11, i01
+			k += 6
+		}
+	}
+
+	mg.mesh_compute_normals(pos, idx, nrm)
+
+	m := mg.Mesh{
+		positions = pos,
+		normals   = nrm,
+		uvs       = uvs,
+		indices   = idx,
+	}
+	slots := []base.Asset_Id{cache.terrain_mat}
+	opts := host.Mesh_Generate_Options{
+		no_lods   = true,
+		collision = true,
+		label     = fmt.tprintf("land_%d_%d", cell.grid_x, cell.grid_y),
+	}
+	mesh_id, ok := host.assets_mesh_generate(assets, m, slots, nil, opts)
+	if !ok {return}
+
+	e := core.commands_create(commands)
+	core.commands_add(commands, e, core.Transient{})
+	core.commands_add(commands, e, core.Transform{
+		position = {0, 0, 0},
+		rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
+		scale    = {1, 1, 1},
+	})
+	core.commands_add(commands, e, render.Mesh_Renderer{
+		mesh    = mesh_id,
+		shape   = .None,
+		shadows = true,
+	})
+	core.commands_add(commands, e, phys.collider_mesh())
+	append(&cache.spawned_ents, e)
+	cache.lands_built += 1
+}
+
+@(private="file")
+select_initial_world :: proc(
+	cache: ^F4_Cache,
+	targets: ^core.Table(F4_Cell_Target, .Read),
+) {
+	desired := "sanctuaryext"
+	radius := i32(1)
+	if targets != nil && core.count(targets) > 0 {
+		t := core.at(targets, 0)
+		if name := base.text_get(t.cell_edid[:]); name != "" {
+			desired = strings.to_lower(name, context.temp_allocator)
+		}
+		if t.radius > 0 {radius = min(t.radius, 2)}
+	}
+
+	target_cell: port.Cell_Info
+	found := false
+	if rec, ok := port.esm_find_by_edid(&cache.esm, desired); ok && rec.kind == port.TAG_CELL {
+		if cidx, cok := cache.esm.cell_by_id[rec.form_id]; cok {
+			target_cell = cache.esm.cells[cidx]
+			found = true
+		}
+	}
+	if !found {
+		// Fallback to first exterior cell with refs
+		for c in cache.esm.cells {
+			if !c.is_interior && c.ref_count > 20 {
+				target_cell = c
+				found = true
+				break
+			}
+		}
+	}
+	if !found && len(cache.esm.cells) > 0 {
+		target_cell = cache.esm.cells[0]
+		found = true
+	}
+	if !found {return}
+
+	cache.world_id = target_cell.world_id
+	cache.center_gx = target_cell.grid_x
+	cache.center_gy = target_cell.grid_y
+
+	// Floating origin at center of target cell
+	if target_cell.is_interior {
+		cache.origin_fo4 = {0, 0, 0}
+		append(&cache.active_cells, target_cell.form_id)
+	} else {
+		cache.origin_fo4 = {
+			(f32(target_cell.grid_x) + 0.5) * FO4_CELL_UNITS,
+			(f32(target_cell.grid_y) + 0.5) * FO4_CELL_UNITS,
+			0,
+		}
+		for c in cache.esm.cells {
+			if c.is_interior || c.world_id != cache.world_id {continue}
+			if abs(c.grid_x - cache.center_gx) <= radius && abs(c.grid_y - cache.center_gy) <= radius {
+				append(&cache.active_cells, c.form_id)
+			}
+		}
+	}
+
+	// Build active cell set for fast lookup
+	active_set := make(map[u32]bool, len(cache.active_cells) * 2, context.temp_allocator)
+	for cid in cache.active_cells {active_set[cid] = true}
+
+	// Queue LAND chunks for active cells and estimate terrain height at origin
+	origin_z_sum := f32(0)
+	origin_z_cnt := 0
+	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
+	heights: [port.LAND_GRID_SIZE * port.LAND_GRID_SIZE]f32
+	for land, li in cache.esm.lands {
+		if land.cell_id not_in active_set {continue}
+		append(&cache.pending_lands, u32(li))
+		if land.cell_id == target_cell.form_id {
+			if port.esm_decode_land_heights(&cache.esm, land, &heights, &scratch) {
+				mid := (port.LAND_GRID_SIZE / 2) * port.LAND_GRID_SIZE + (port.LAND_GRID_SIZE / 2)
+				origin_z_sum += heights[mid]
+				origin_z_cnt += 1
+			}
+		}
+	}
+	if origin_z_cnt > 0 {
+		cache.origin_fo4.z = origin_z_sum / f32(origin_z_cnt)
+	}
+
+	// Queue static REFRs in active cells
+	for r, ri in cache.esm.refs {
+		if r.cell_id not_in active_set {continue}
+		if r.is_actor {continue}
+		if (r.flags & (port.RECORD_FLAG_DELETED | port.RECORD_FLAG_DISABLED)) != 0 {continue}
+		base_rec, bok := port.esm_find_by_id(&cache.esm, r.base_id)
+		if !bok || base_rec.model_path == "" {continue}
+		append(&cache.pending_refs, u32(ri))
+	}
+}
+
+@(private="file")
+ensure_default_scene_rig :: proc(
+	commands: core.Commands,
+	cameras: ^core.Table(render.Camera, .Read),
+	suns: ^core.Table(render.Sun, .Read),
+) {
+	if suns == nil || core.count(suns) == 0 {
+		e := core.commands_create(commands)
+		core.commands_add(commands, e, core.Transient{})
+		// Angled afternoon sun shining down toward -Z
+		q := linalg.quaternion_angle_axis_f32(0.6, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(-0.75, {1, 0, 0})
+		rot: mm.Quat
+		rot.x, rot.y, rot.z, rot.w = q.x, q.y, q.z, q.w
+		core.commands_add(commands, e, core.Transform{
+			position = {0, 50, 0},
+			rotation = rot,
+			scale    = {1, 1, 1},
+		})
+		core.commands_add(commands, e, render.SUN_DEFAULT)
+	}
+	if cameras == nil || core.count(cameras) == 0 {
+		e := core.commands_create(commands)
+		core.commands_add(commands, e, core.Transient{})
+		q := linalg.quaternion_angle_axis_f32(0.35, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(-0.18, {1, 0, 0})
+		rot: mm.Quat
+		rot.x, rot.y, rot.z, rot.w = q.x, q.y, q.z, q.w
+		core.commands_add(commands, e, core.Transform{
+			position = {0, 6.0, 12.0},
+			rotation = rot,
+			scale    = {1, 1, 1},
+		})
+		core.commands_add(commands, e, render.Camera{
+			fov    = 70 * mm.RAD_PER_DEG,
+			near   = 0.1,
+			active = true,
+		})
+	}
+}
+
+f4_world_tick :: proc(
+	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	commands: core.Commands,
+	targets: ^core.Table(F4_Cell_Target, .Read),
+	cameras: ^core.Table(render.Camera, .Read),
+	suns: ^core.Table(render.Sun, .Read),
+) {
+	ensure_base_materials(cache, assets)
+
+	if !cache.world_ready {
+		cache.world_ready = true
+		select_initial_world(cache, targets)
+		ensure_default_scene_rig(commands, cameras, suns)
+		fmt.printfln(
+			"[f4] world ready: %d active cells, %d pending lands, %d pending refs, origin=(%.0f, %.0f, %.0f)",
+			len(cache.active_cells), len(cache.pending_lands), len(cache.pending_refs),
+			cache.origin_fo4.x, cache.origin_fo4.y, cache.origin_fo4.z,
+		)
+	}
+
+	t0 := ctime.tick_now()
+
+	// Stream LAND terrain chunks (with static collision)
+	lands_this_tick := 0
+	for len(cache.pending_lands) > 0 && lands_this_tick < MAX_LANDS_PER_TICK && ctime.tick_since(t0) < STREAM_TIME_BUDGET {
+		li := pop(&cache.pending_lands)
+		build_land_chunk(cache, assets, commands, cache.esm.lands[li])
+		lands_this_tick += 1
+	}
+
+	// Stream static REFR meshes + colliders with per-tick time and mesh budgets
+	mesh_budget := MAX_NEW_MESHES_PER_TICK
+	spawned_this_tick := 0
+	for len(cache.pending_refs) > 0 && spawned_this_tick < MAX_SPAWN_REFS_PER_TICK && ctime.tick_since(t0) < STREAM_TIME_BUDGET {
+		ri := cache.pending_refs[len(cache.pending_refs) - 1]
+		ref := cache.esm.refs[ri]
+		base_rec, bok := port.esm_find_by_id(&cache.esm, ref.base_id)
+		if !bok || base_rec.model_path == "" {
+			pop(&cache.pending_refs)
+			continue
+		}
+		mesh_id, ready := get_or_load_nif_mesh(cache, assets, base_rec.model_path, &mesh_budget)
+		if !ready {break} // mesh build budget exhausted for this tick
+		pop(&cache.pending_refs)
+		if mesh_id == {} {continue}
+
+		sc := ref.scale > 0 ? ref.scale : 1.0
+		e := core.commands_create(commands)
+		core.commands_add(commands, e, core.Transient{})
+		core.commands_add(commands, e, core.Transform{
+			position = fo4_to_mirai_pos(ref.pos, cache.origin_fo4),
+			rotation = fo4_rot_to_mirai_quat(ref.rot),
+			scale    = {sc, sc, sc},
+		})
+		core.commands_add(commands, e, render.Mesh_Renderer{
+			mesh    = mesh_id,
+			shape   = .None,
+			shadows = true,
+		})
+		norm := port.normalize_path(base_rec.model_path, context.temp_allocator)
+		if !strings.has_prefix(norm, "meshes/") {norm = fmt.tprintf("meshes/%s", norm)}
+		if wants_mesh_collider(norm) && cache.colliders_built < MAX_MESH_COLLIDERS {
+			core.commands_add(commands, e, phys.collider_mesh())
+			cache.colliders_built += 1
+		}
+		append(&cache.spawned_ents, e)
+		cache.refs_spawned += 1
+		spawned_this_tick += 1
+	}
+}
