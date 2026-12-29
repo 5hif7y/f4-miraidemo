@@ -264,7 +264,8 @@ build_dds_dx10_header :: proc(e: BA2_Entry, pitch_or_linear: u32) -> [148]u8 {
 
 // Reads and decompresses a single entry from a BA2 archive.
 // For DX10 entries, prepends a standard 148-byte DDS+DX10 header.
-ba2_extract_entry :: proc(ar: ^BA2_Archive, entry_idx: u32, allocator := context.allocator) -> (out: []u8, ok: bool) {
+// When max_dim > 0 on a DX10 texture, skips decompressing mip chunks strictly larger than max_dim.
+ba2_extract_entry :: proc(ar: ^BA2_Archive, entry_idx: u32, allocator := context.allocator, max_dim := 0) -> (out: []u8, ok: bool) {
 	if int(entry_idx) >= len(ar.entries) {return nil, false}
 	e := ar.entries[entry_idx]
 
@@ -295,23 +296,46 @@ ba2_extract_entry :: proc(ar: ^BA2_Archive, entry_idx: u32, allocator := context
 		return dyn[:], true
 	}
 
-	// DX10 texture: concatenate all chunks after a 148-byte DDS DX10 header.
-	total_payload := 0
-	first_unpacked := u32(0)
+	// DX10 texture: concatenate chunks from the first chunk whose mip fits max_dim.
 	c0 := int(e.chunk_start)
 	c1 := c0 + int(e.chunk_count)
-	if c1 > len(ar.chunks) {return nil, false}
-	for ci in c0..<c1 {
-		if ci == c0 {first_unpacked = ar.chunks[ci].unpacked_size}
+	if c1 > len(ar.chunks) || c0 >= c1 {return nil, false}
+
+	start_ci := c0
+	if max_dim > 0 && e.is_cubemap == 0 {
+		for ci in c0..<c1 - 1 {
+			sm := uint(ar.chunks[ci].start_mip)
+			mw := max(1, int(e.width) >> sm)
+			mh := max(1, int(e.height) >> sm)
+			if mw <= max_dim && mh <= max_dim {break}
+			start_ci = ci + 1
+		}
+	}
+
+	skip_mip := ar.chunks[start_ci].start_mip
+	adj_e := e
+	if skip_mip > 0 {
+		adj_e.width = u16(max(1, int(e.width) >> uint(skip_mip)))
+		adj_e.height = u16(max(1, int(e.height) >> uint(skip_mip)))
+		if e.num_mips > u8(skip_mip) {
+			adj_e.num_mips = e.num_mips - u8(skip_mip)
+		} else {
+			adj_e.num_mips = 1
+		}
+	}
+
+	total_payload := 0
+	first_unpacked := ar.chunks[start_ci].unpacked_size
+	for ci in start_ci..<c1 {
 		total_payload += int(ar.chunks[ci].unpacked_size)
 	}
 
 	result := make([]u8, 148 + total_payload, allocator)
-	hdr := build_dds_dx10_header(e, first_unpacked)
+	hdr := build_dds_dx10_header(adj_e, first_unpacked)
 	copy(result[0:148], hdr[:])
 
 	dst_off := 148
-	for ci in c0..<c1 {
+	for ci in start_ci..<c1 {
 		ch := ar.chunks[ci]
 		if ch.packed_size == 0 {
 			if n, rerr := os.read_at(f, result[dst_off:dst_off+int(ch.unpacked_size)], i64(ch.offset));
@@ -384,7 +408,8 @@ vfs_destroy :: proc(v: ^VFS) {
 }
 
 // Reads a virtual path (e.g. "strings/fallout4_en.strings"), preferring loose files in Data/.
-vfs_read :: proc(v: ^VFS, virtual_path: string, allocator := context.allocator) -> (data: []u8, ok: bool) {
+// When max_dim > 0 on a DX10 texture, skips decompressing oversized mip chunks.
+vfs_read :: proc(v: ^VFS, virtual_path: string, allocator := context.allocator, max_dim := 0) -> (data: []u8, ok: bool) {
 	norm := normalize_path(virtual_path, context.temp_allocator)
 
 	// Loose file override in Data/.
@@ -397,7 +422,7 @@ vfs_read :: proc(v: ^VFS, virtual_path: string, allocator := context.allocator) 
 
 	loc, found := v.index[norm]
 	if !found {return nil, false}
-	return ba2_extract_entry(&v.archives[loc.archive_idx], loc.entry_idx, allocator)
+	return ba2_extract_entry(&v.archives[loc.archive_idx], loc.entry_idx, allocator, max_dim)
 }
 
 vfs_has :: proc(v: ^VFS, virtual_path: string) -> bool {

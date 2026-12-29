@@ -25,7 +25,7 @@ MAX_SPAWN_REFS_PER_TICK :: 32
 MAX_LANDS_PER_TICK :: 1
 MAX_MESH_COLLIDERS :: 512
 STREAM_TIME_BUDGET :: 4 * ctime.Millisecond
-TEXTURE_MAX_DIM :: 128
+TEXTURE_MAX_DIM :: 512
 
 @(private="file")
 wants_mesh_collider :: proc(norm_path: string) -> bool {
@@ -131,10 +131,30 @@ get_or_load_texture :: proc(cache: ^F4_Cache, assets: ^host.Assets, path: string
 	if id, known := cache.tex_ids[path]; known {return id}
 
 	id: base.Asset_Id
-	if raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator); rok {
-		if px, w, h, dds_srgb, dok := port.dds_decode_rgba8(raw, TEXTURE_MAX_DIM, context.temp_allocator); dok {
-			if made, mok := host.assets_texture_generate(assets, px, w, h, srgb || dds_srgb, path); mok {
-				id = made
+	if raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator, max_dim = TEXTURE_MAX_DIM); rok {
+		// Fast path: upload GPU-compressed BC1/BC5/BC7 mip chains directly (zero CPU decode / mipgen).
+		if levels, w, h, fmt_dds, dds_srgb, mok := port.dds_extract_mips(raw, TEXTURE_MAX_DIM, context.temp_allocator); mok {
+			direct_fmt: asset.Texture_Format
+			can_direct := false
+			#partial switch fmt_dds {
+			case .BC1: direct_fmt = .BC1; can_direct = true
+			case .BC5: direct_fmt = .BC5; can_direct = true
+			case .BC7: direct_fmt = .BC7; can_direct = true
+			case .RGBA8: direct_fmt = .RGBA8; can_direct = true
+			}
+			if can_direct {
+				use_srgb := (srgb || dds_srgb) && direct_fmt != .BC5
+				if made, gok := host.assets_texture_generate_mips(assets, levels, w, h, direct_fmt, use_srgb, path); gok {
+					id = made
+				}
+			}
+		}
+		// Fallback for BC2/BC3/BC4/BGRA8: decode to compact RGBA8 so CPU mipgen stays negligible.
+		if id == {} {
+			if px, w, h, dds_srgb, dok := port.dds_decode_rgba8(raw, 128, context.temp_allocator); dok {
+				if made, mok := host.assets_texture_generate(assets, px, w, h, srgb || dds_srgb, path); mok {
+					id = made
+				}
 			}
 		}
 	}

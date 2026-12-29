@@ -107,6 +107,47 @@ dds_mip_bytes :: proc(fmt: DDS_Format, w, h: int) -> int {
 	return 0
 }
 
+// Extracts raw GPU-ready mip level slices from a DDS buffer without CPU decoding.
+// Slices start at the first mip with max(w, h) <= max_dim (if max_dim > 0).
+dds_extract_mips :: proc(
+	data: []u8,
+	max_dim := 512,
+	allocator := context.temp_allocator,
+) -> (levels: [][]u8, width, height: int, format: DDS_Format, srgb: bool, ok: bool) {
+	info := dds_parse_header(data) or_return
+	w, h := info.width, info.height
+	off := info.data_offset
+	start_mip := 0
+
+	if max_dim > 0 && info.mip_count > 1 {
+		for mip in 0 ..< info.mip_count - 1 {
+			if w <= max_dim && h <= max_dim {break}
+			step := dds_mip_bytes(info.format, w, h)
+			nw := max(1, w / 2)
+			nh := max(1, h / 2)
+			next_step := dds_mip_bytes(info.format, nw, nh)
+			if off + step + next_step > len(data) {break}
+			off += step
+			w, h = nw, nh
+			start_mip = mip + 1
+		}
+	}
+
+	out := make([dynamic][]u8, 0, max(1, info.mip_count - start_mip), allocator)
+	lw, lh := w, h
+	for _ in start_mip ..< info.mip_count {
+		sz := dds_mip_bytes(info.format, lw, lh)
+		if sz <= 0 || off + sz > len(data) {break}
+		append(&out, data[off:off+sz])
+		off += sz
+		if lw == 1 && lh == 1 {break}
+		lw = max(1, lw / 2)
+		lh = max(1, lh / 2)
+	}
+	if len(out) == 0 {return nil, 0, 0, .Unknown, false, false}
+	return out[:], w, h, info.format, info.srgb, true
+}
+
 // Decodes a DDS texture into top-down RGBA8 pixels.
 // If max_dim > 0 and the DDS contains a mipmap chain, jumps directly to the first
 // mip level with max(w, h) <= max_dim to avoid unnecessary CPU decode work.
