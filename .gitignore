@@ -1,0 +1,7 @@
+.mirai/
+bin/
+Fallout 4/
+*.log
+*.lsd
+*.folded
+.DS_Store

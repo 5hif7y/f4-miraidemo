@@ -1,0 +1,40 @@
+{
+  "name": "f4_miraidemo",
+  "version": "0.1.0",
+  "identifier": "",
+  "icon": "",
+  "thumbnail": "",
+  "start_scene": "main.scene",
+  "plugins": [
+    "spawn",
+    "physics",
+    "locomotion",
+    "animation",
+    "abilities",
+    "behavior",
+    "navigation",
+    "inventory",
+    "streaming",
+    "terrain",
+    "water",
+    "fog",
+    "playtest",
+    "ui_inspector",
+    "f4"
+  ],
+  "sources": [],
+  "window": {
+    "title": "Fallout 4 - Mirai demo",
+    "mode": "Windowed",
+    "width": 1280,
+    "height": 720
+  },
+  "build": {
+    "executable": "",
+    "optimization": "Minimal",
+    "debug": false,
+    "defines": [],
+    "compression": ""
+  },
+  "game_id": ""
+}
