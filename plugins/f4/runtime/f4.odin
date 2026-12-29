@@ -32,6 +32,7 @@ F4_Cache :: struct {
 	world_ready:    bool,
 	player_spawned: bool,
 	sound_ready:    bool,
+	hud_inv_built:  bool,
 	origin_fo4:     [3]f32,
 	world_id:       u32,
 	center_gx:      i32,
@@ -73,6 +74,8 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	port.strings_destroy(&cache.strings)
 	port.vfs_destroy(&cache.vfs)
 	delete(cache.folder)
+	cache.sound_ui = {}
+	cache.sound_fire = {}
 	cache^ = {}
 }
 
@@ -127,8 +130,10 @@ f4_bootstrap :: proc(
 				_ = port.strings_load_from_vfs(&cache.strings, &cache.vfs)
 			}
 			esm_path := fmt.tprintf("%s/Data/Fallout4.esm", found)
-			if esm, eok := port.esm_load_file(esm_path); eok {
+			if esm, eok := port.esm_load_file(esm_path, lazy_cells = true); eok {
 				cache.esm = esm
+			} else {
+				fmt.printfln("[f4] failed to load %s", esm_path)
 			}
 			cache.vm = port.pex_vm_init()
 			fmt.printfln("[f4] mounted %s: %d BA2s, %d ESM records, assets=%v", found, len(cache.vfs.archives), len(cache.esm.records), assets != nil)

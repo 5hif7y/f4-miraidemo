@@ -258,6 +258,7 @@ pr_function :: proc(r: ^Pex_Reader, tbl: []string, name: string, allocator := co
 				va_len_v := pr_var_data(r, tbl)
 				va_count := va_len_v.kind == .Int ? int(va_len_v.i) : 0
 				if va_count < 0 || va_count > 64 {
+					delete(args)
 					r.err = true
 					return fn
 				}

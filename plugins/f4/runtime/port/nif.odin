@@ -278,7 +278,9 @@ parse_header :: proc(data: []u8, allocator := context.temp_allocator) -> (h: NIF
 
 	h.block_type_idx = make([]u16, num_blocks, allocator)
 	for i in 0 ..< num_blocks {
-		h.block_type_idx[i] = nr_u16(&r) or_return
+		ti := nr_u16(&r) or_return
+		if int(ti) >= num_types {return {}, false}
+		h.block_type_idx[i] = ti
 	}
 
 	h.block_sizes = make([]int, num_blocks, allocator)
@@ -358,10 +360,9 @@ parse_shader_info :: proc(
 		if !ok0 {return}
 		s0 := get_nif_string(h, first)
 		name_idx := first
-		if !(strings.has_suffix(strings.to_lower(s0, context.temp_allocator), ".bgsm") ||
-			strings.has_suffix(strings.to_lower(s0, context.temp_allocator), ".bgem")) {
-			// Try interpreting first as shader_type (0..22) and next i32 as name_idx
-			if first >= 0 && first <= 32 {
+		if !(ascii_has_suffix(s0, ".bgsm") || ascii_has_suffix(s0, ".bgem")) {
+			// In FO4 (user_version_2 == 130), shader_type precedes name_idx when name is not at offset 0.
+			if h.user_version_2 >= 130 && first >= 0 && first <= 22 {
 				if second, ok1 := nr_i32(&sr); ok1 {
 					name_idx = second
 				}
@@ -492,6 +493,7 @@ parse_trishape :: proc(
 	r.pos += num_verts * vsize
 
 	if r.pos + num_tris * 6 > len(r.data) {return}
+	if num_tris > 2_000_000 || r.pos + num_tris * 6 > len(r.data) {return}
 	ibuf := r.data[r.pos : r.pos + num_tris * 6]
 
 	positions := make([][3]f32, num_verts, allocator)
@@ -572,7 +574,10 @@ parse_trishape :: proc(
 		return
 	}
 	if valid_tris < num_tris {
-		indices = indices[:valid_tris*3]
+		shrunk := make([]u32, valid_tris * 3, allocator)
+		copy(shrunk, indices[:valid_tris * 3])
+		delete(indices, allocator)
+		indices = shrunk
 	}
 
 	shape := NIF_Shape{

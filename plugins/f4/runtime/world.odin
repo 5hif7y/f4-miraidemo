@@ -179,13 +179,9 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 	alpha_ref := shape.alpha_ref
 	two_sided := shape.two_sided
 
-	parsed_mat: port.Material_Data
-	has_bgsm := false
 	if shape.material_path != "" {
 		if raw, rok := port.vfs_read(&cache.vfs, shape.material_path, context.temp_allocator); rok {
 			if m, mok := port.material_parse(raw, context.temp_allocator); mok {
-				parsed_mat = m
-				has_bgsm = true
 				if m.diffuse_tex != "" {diff_path = m.diffuse_tex}
 				if m.normal_tex != "" {nrm_path = m.normal_tex}
 				if m.glow_tex != "" {glow_path = m.glow_tex}
@@ -202,8 +198,6 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 			}
 		}
 	}
-	_ = parsed_mat
-	_ = has_bgsm
 
 	if tid := get_or_load_texture(cache, assets, diff_path, true); tid != {} {
 		info.maps.base_color.texture = tid
@@ -320,7 +314,7 @@ get_or_load_nif_mesh :: proc(
 		indices   = idx[:],
 		materials = tri_mats[:],
 	}
-	collide := wants_mesh_collider(norm)
+	collide := wants_mesh_collider(norm) && cache.colliders_built < MAX_MESH_COLLIDERS
 	opts := host.Mesh_Generate_Options{
 		no_lods   = true,
 		collision = collide,
@@ -480,9 +474,12 @@ select_initial_world :: proc(
 		}
 	}
 
-	// Build active cell set for fast lookup
+	// Build active cell set and materialize deferred CELL child GRUPs on demand
 	active_set := make(map[u32]bool, len(cache.active_cells) * 2, context.temp_allocator)
-	for cid in cache.active_cells {active_set[cid] = true}
+	for cid in cache.active_cells {
+		active_set[cid] = true
+		port.esm_materialize_cell(&cache.esm, cid)
+	}
 
 	// Queue LAND chunks for active cells and estimate terrain height at origin
 	origin_z_sum := f32(0)
@@ -590,20 +587,29 @@ f4_world_tick :: proc(
 		lands_this_tick += 1
 	}
 
-	// Stream static REFR meshes + colliders with per-tick time and mesh budgets
+	// Stream static REFR meshes + colliders with per-tick time and mesh budgets.
+	// Scan backward without head-of-line blocking so cached meshes keep spawning even if mesh_budget == 0.
 	mesh_budget := MAX_NEW_MESHES_PER_TICK
 	spawned_this_tick := 0
-	for len(cache.pending_refs) > 0 && spawned_this_tick < MAX_SPAWN_REFS_PER_TICK && ctime.tick_since(t0) < STREAM_TIME_BUDGET {
-		ri := cache.pending_refs[len(cache.pending_refs) - 1]
+	vscratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
+	vscripts := make([dynamic]string, 0, 2, context.temp_allocator)
+	i := len(cache.pending_refs) - 1
+	for i >= 0 && spawned_this_tick < MAX_SPAWN_REFS_PER_TICK && ctime.tick_since(t0) < STREAM_TIME_BUDGET {
+		ri := cache.pending_refs[i]
 		ref := cache.esm.refs[ri]
 		base_rec, bok := port.esm_find_by_id(&cache.esm, ref.base_id)
 		if !bok || base_rec.model_path == "" {
-			pop(&cache.pending_refs)
+			unordered_remove(&cache.pending_refs, i)
+			i -= 1
 			continue
 		}
 		mesh_id, ready := get_or_load_nif_mesh(cache, assets, base_rec.model_path, &mesh_budget)
-		if !ready {break} // mesh build budget exhausted for this tick
-		pop(&cache.pending_refs)
+		if !ready {
+			i -= 1
+			continue
+		}
+		unordered_remove(&cache.pending_refs, i)
+		i -= 1
 		if mesh_id == {} {continue}
 
 		sc := ref.scale > 0 ? ref.scale : 1.0
@@ -632,9 +638,8 @@ f4_world_tick :: proc(
 				if s, sok := port.strings_lookup(&cache.strings, base_rec.full_id); sok && s != "" {lbl = s}
 			}
 			base.text_set(tag.label[:], lbl)
-			// Bind first VMAD script if present
-			vscratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
-			vscripts := make([dynamic]string, 0, 2, context.temp_allocator)
+			// Bind first VMAD script if present (reusing scratch buffers)
+			clear(&vscripts)
 			if port.esm_extract_vmad_scripts(&cache.esm, base_rec, &vscripts, &vscratch) > 0 {
 				base.text_set(tag.script_name[:], vscripts[0])
 			}

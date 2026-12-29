@@ -15,7 +15,6 @@ import port "project:plugins/f4/runtime/port"
 
 PLAYER_EYE_HEIGHT :: f32(1.65)
 PLAYER_WALK_SPEED :: f32(5.2)
-PLAYER_JUMP_SPEED :: f32(5.6)
 PLAYER_INTERACT_DIST :: f32(4.5)
 PLAYER_FIRE_DIST :: f32(80.0)
 PLAYER_MAG_SIZE :: i32(12)
@@ -442,13 +441,16 @@ f4_gameplay_tick :: proc(
 			hud.npc_count = i32(core.count(npcs))
 			base.text_set(hud.interact_prompt[:], prompt)
 			base.text_set(hud.location[:], "Sanctuary Hills")
-			if inv, iok := core.get(inventories, pe); iok {
-				sb := strings.builder_make(context.temp_allocator)
-				for i in 0..<int(inv.count) {
-					if i > 0 {strings.write_string(&sb, ", ")}
-					strings.write_string(&sb, base.text_get(inv.items[i].name[:]))
+			if !cache.hud_inv_built {
+				if inv, iok := core.get(inventories, pe); iok {
+					sb := strings.builder_make(context.temp_allocator)
+					for i in 0..<int(inv.count) {
+						if i > 0 {strings.write_string(&sb, ", ")}
+						strings.write_string(&sb, base.text_get(inv.items[i].name[:]))
+					}
+					base.text_set(hud.inventory_summary[:], strings.to_string(sb))
+					cache.hud_inv_built = true
 				}
-				base.text_set(hud.inventory_summary[:], strings.to_string(sb))
 			}
 		}
 		break

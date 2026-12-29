@@ -36,7 +36,7 @@ dds_parse_header :: proc(data: []u8) -> (info: DDS_Header_Info, ok: bool) {
 	height, _ := endian.get_u32(data[12:16], .Little)
 	width, _ := endian.get_u32(data[16:20], .Little)
 	mips, _ := endian.get_u32(data[28:32], .Little)
-	if width == 0 || height == 0 {return {}, false}
+	if width == 0 || height == 0 || width > 16384 || height > 16384 {return {}, false}
 	if mips == 0 {mips = 1}
 
 	pf_flags, _ := endian.get_u32(data[80:84], .Little)

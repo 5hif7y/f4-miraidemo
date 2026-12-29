@@ -1,24 +1,29 @@
 package f4_port
 
+import "base:runtime"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:strings"
 
 Strings_Table :: struct {
-	entries: map[u32]string,
-	blobs:   [dynamic][]u8, // backing buffers owned by the table
+	entries:   map[u32]string,
+	blobs:     [dynamic][]u8, // backing buffers owned by the table
+	allocator: runtime.Allocator,
 }
 
 strings_init :: proc(allocator := context.allocator) -> Strings_Table {
 	return Strings_Table{
-		entries = make(map[u32]string, 4096, allocator),
-		blobs   = make([dynamic][]u8, 0, 8, allocator),
+		entries   = make(map[u32]string, 4096, allocator),
+		blobs     = make([dynamic][]u8, 0, 8, allocator),
+		allocator = allocator,
 	}
 }
 
 strings_destroy :: proc(st: ^Strings_Table) {
+	alloc := st.allocator
+	if alloc.procedure == nil {alloc = context.allocator}
 	delete(st.entries)
-	for b in st.blobs {delete(b)}
+	for b in st.blobs {delete(b, alloc)}
 	delete(st.blobs)
 	st^ = {}
 }

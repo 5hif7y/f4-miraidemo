@@ -1,9 +1,12 @@
 package f4_port
 
+import "base:runtime"
 import "core:compress/deflate"
 import "core:encoding/endian"
 import "core:os"
 import "core:strings"
+
+ESM_MAX_GRUP_DEPTH :: 16
 
 FourCC :: [4]u8
 
@@ -50,7 +53,7 @@ Form_Record :: struct {
 	full_id:      u32,    // localized string ID (or 0)
 	full_text:    string, // inline FULL text if non-localized
 	model_path:   string, // MODL subrecord if present
-	file_offset:  u32,    // offset of record payload inside raw ESM buffer
+	file_offset:  u64,    // offset of record payload inside raw ESM buffer
 	data_size:    u32,    // raw payload size in ESM buffer
 }
 
@@ -84,19 +87,30 @@ Land_Info :: struct {
 	record_idx:  u32,
 }
 
+Cell_Grup_Span :: struct {
+	start:    int,
+	end:      int,
+	world_id: u32,
+	cell_id:  u32,
+}
+
 Form_Store :: struct {
-	raw:         []u8, // entire ESM file buffer (read-only)
-	localized:   bool, // TES4 localized strings flag (0x80)
-	records:     [dynamic]Form_Record,
-	by_id:       map[u32]u32,    // form_id -> index in records
-	by_edid:     map[string]u32, // lowercase EDID -> form_id
-	cells:       [dynamic]Cell_Info,
-	cell_by_id:  map[u32]u32,    // cell form_id -> index in cells
-	refs:        [dynamic]Ref_Info,
-	lands:       [dynamic]Land_Info,
-	kind_counts: map[FourCC]u32,
+	raw:                []u8, // entire ESM file buffer (read-only)
+	localized:          bool, // TES4 localized strings flag (0x80)
+	lazy_cells:         bool, // defer parsing CELL child GRUPs until materialized
+	allocator:          runtime.Allocator,
+	records:            [dynamic]Form_Record,
+	by_id:              map[u32]u32,    // form_id -> index in records
+	by_edid:            map[string]u32, // lowercase EDID -> form_id
+	cells:              [dynamic]Cell_Info,
+	cell_by_id:         map[u32]u32,    // cell form_id -> index in cells
+	cell_grups:         map[u32][dynamic]Cell_Grup_Span,
+	materialized_cells: map[u32]bool,
+	refs:               [dynamic]Ref_Info,
+	lands:              [dynamic]Land_Info,
+	kind_counts:        map[FourCC]u32,
 	// Owns copies of strings that came from compressed records.
-	owned_strings: [dynamic]string,
+	owned_strings:      [dynamic]string,
 }
 
 Subrecord_Cursor :: struct {
@@ -200,9 +214,12 @@ parse_group_range :: proc(
 	start, end: int,
 	parent_world: u32,
 	parent_cell: u32,
+	depth: int,
+	defer_cell_children: bool,
 	scratch: ^[dynamic]u8,
 	allocator := context.allocator,
 ) {
+	if depth > ESM_MAX_GRUP_DEPTH {return}
 	pos := start
 	cur_world := parent_world
 	cur_cell := parent_cell
@@ -226,7 +243,23 @@ parse_group_range :: proc(
 				child_cell = label
 			}
 
-			parse_group_range(store, pos + 24, pos + grup_size, child_world, child_cell, scratch, allocator)
+			if defer_cell_children && (grup_type == 6 || grup_type == 8 || grup_type == 9) && child_cell != 0 {
+				spans := &store.cell_grups[child_cell]
+				if spans == nil {
+					store.cell_grups[child_cell] = make([dynamic]Cell_Grup_Span, 0, 2, allocator)
+					spans = &store.cell_grups[child_cell]
+				}
+				append(spans, Cell_Grup_Span{
+					start    = pos + 24,
+					end      = pos + grup_size,
+					world_id = child_world,
+					cell_id  = child_cell,
+				})
+				pos += grup_size
+				continue
+			}
+
+			parse_group_range(store, pos + 24, pos + grup_size, child_world, child_cell, depth + 1, defer_cell_children, scratch, allocator)
 			pos += grup_size
 			continue
 		}
@@ -258,7 +291,7 @@ parse_group_range :: proc(
 			flags        = flags,
 			parent_cell  = cur_cell,
 			parent_world = cur_world,
-			file_offset  = u32(payload_off),
+			file_offset  = u64(payload_off),
 			data_size    = u32(data_size),
 		}
 
@@ -350,6 +383,9 @@ parse_group_range :: proc(
 						flags    = flags,
 						is_actor = tag == TAG_ACHR,
 					})
+					if cidx, cok := store.cell_by_id[cur_cell]; cok {
+						store.cells[cidx].ref_count += 1
+					}
 				}
 			}
 		}
@@ -358,7 +394,7 @@ parse_group_range :: proc(
 		append(&store.records, rec)
 		store.by_id[form_id] = rec_idx
 		if rec.edid != "" {
-			low := strings.to_lower(rec.edid, allocator)
+			low := ascii_to_lower(rec.edid, allocator)
 			append(&store.owned_strings, low)
 			store.by_edid[low] = form_id
 		}
@@ -377,49 +413,78 @@ parse_group_range :: proc(
 	}
 }
 
+// Materializes deferred CELL child GRUPs (REFR/ACHR/LAND) for a single cell on demand.
+esm_materialize_cell :: proc(store: ^Form_Store, cell_id: u32) {
+	if !store.lazy_cells || cell_id == 0 {return}
+	if store.materialized_cells[cell_id] {return}
+	store.materialized_cells[cell_id] = true
+
+	spans, has := store.cell_grups[cell_id]
+	if !has || len(spans) == 0 {return}
+
+	alloc := store.allocator
+	if alloc.procedure == nil {alloc = context.allocator}
+	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
+	defer delete(scratch)
+	for sp in spans {
+		parse_group_range(store, sp.start, sp.end, sp.world_id, sp.cell_id, 1, false, &scratch, alloc)
+	}
+}
+
 // Loads and indexes an ESM4 file (e.g. Data/Fallout4.esm) from disk in read-only mode.
-esm_load_file :: proc(path: string, allocator := context.allocator) -> (store: Form_Store, ok: bool) {
+esm_load_file :: proc(path: string, allocator := context.allocator, lazy_cells := false) -> (store: Form_Store, ok: bool) {
 	raw, err := os.read_entire_file_from_path(path, allocator)
 	if err != nil {return {}, false}
-	return esm_load_buffer(raw, allocator)
+	return esm_load_buffer(raw, allocator, lazy_cells)
 }
 
 // Parses an ESM4 buffer (taking ownership of `raw`).
-esm_load_buffer :: proc(raw: []u8, allocator := context.allocator) -> (store: Form_Store, ok: bool) {
+esm_load_buffer :: proc(raw: []u8, allocator := context.allocator, lazy_cells := false) -> (store: Form_Store, ok: bool) {
 	if len(raw) < 24 || string(raw[0:4]) != "TES4" {
 		delete(raw, allocator)
 		return {}, false
 	}
 
 	store.raw = raw
-	store.records = make([dynamic]Form_Record, 0, 16384, allocator)
-	store.by_id = make(map[u32]u32, 16384, allocator)
-	store.by_edid = make(map[string]u32, 4096, allocator)
-	store.cells = make([dynamic]Cell_Info, 0, 1024, allocator)
-	store.cell_by_id = make(map[u32]u32, 1024, allocator)
-	store.refs = make([dynamic]Ref_Info, 0, 32768, allocator)
+	store.lazy_cells = lazy_cells
+	store.allocator = allocator
+	rec_cap := lazy_cells ? 262144 : 524288
+	ref_cap := lazy_cells ? 4096 : 262144
+	store.records = make([dynamic]Form_Record, 0, rec_cap, allocator)
+	store.by_id = make(map[u32]u32, rec_cap, allocator)
+	store.by_edid = make(map[string]u32, 65536, allocator)
+	store.cells = make([dynamic]Cell_Info, 0, 32768, allocator)
+	store.cell_by_id = make(map[u32]u32, 32768, allocator)
+	store.cell_grups = make(map[u32][dynamic]Cell_Grup_Span, lazy_cells ? 32768 : 16, allocator)
+	store.materialized_cells = make(map[u32]bool, 64, allocator)
+	store.refs = make([dynamic]Ref_Info, 0, ref_cap, allocator)
 	store.lands = make([dynamic]Land_Info, 0, 1024, allocator)
 	store.kind_counts = make(map[FourCC]u32, 128, allocator)
-	store.owned_strings = make([dynamic]string, 0, 4096, allocator)
+	store.owned_strings = make([dynamic]string, 0, 65536, allocator)
 
 	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
 	defer delete(scratch)
 
-	parse_group_range(&store, 0, len(raw), 0, 0, &scratch, allocator)
+	parse_group_range(&store, 0, len(raw), 0, 0, 0, lazy_cells, &scratch, allocator)
 	return store, true
 }
 
 esm_destroy :: proc(store: ^Form_Store) {
-	delete(store.raw)
+	alloc := store.allocator
+	if alloc.procedure == nil {alloc = context.allocator}
+	delete(store.raw, alloc)
 	delete(store.records)
 	delete(store.by_id)
 	delete(store.by_edid)
 	delete(store.cells)
 	delete(store.cell_by_id)
+	for _, spans in store.cell_grups {delete(spans)}
+	delete(store.cell_grups)
+	delete(store.materialized_cells)
 	delete(store.refs)
 	delete(store.lands)
 	delete(store.kind_counts)
-	for s in store.owned_strings {delete(s)}
+	for s in store.owned_strings {delete(s, alloc)}
 	delete(store.owned_strings)
 	store^ = {}
 }
@@ -431,7 +496,7 @@ esm_find_by_id :: proc(store: ^Form_Store, form_id: u32) -> (Form_Record, bool) 
 }
 
 esm_find_by_edid :: proc(store: ^Form_Store, edid: string) -> (Form_Record, bool) {
-	low := strings.to_lower(edid, context.temp_allocator)
+	low := ascii_to_lower(edid, context.temp_allocator)
 	fid, ok := store.by_edid[low]
 	if !ok {return {}, false}
 	return esm_find_by_id(store, fid)

@@ -149,6 +149,7 @@ material_parse :: proc(data: []u8, allocator := context.allocator) -> (m: Materi
 	m.smoothness = 0.5
 	m.specular_color = {1, 1, 1}
 	m.specular_mult = 1.0
+	defer if !ok {material_destroy(&m, allocator)}
 
 	if m.kind == .BGSM {
 		m.diffuse_tex = mr_string(&r, allocator) or_return
