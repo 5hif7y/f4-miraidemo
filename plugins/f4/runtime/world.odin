@@ -43,7 +43,7 @@ wants_mesh_collider :: proc(norm_path: string) -> bool {
 		strings.has_prefix(norm_path, "meshes/landscape/")
 }
 
-@(private="file")
+@(private="package")
 fo4_to_mirai_pos :: #force_inline proc(p, origin: [3]f32) -> [3]f32 {
 	d := (p - origin) * FO4_TO_METERS
 	return {d.x, d.z, -d.y}
@@ -115,6 +115,14 @@ ensure_base_materials :: proc(cache: ^F4_Cache, assets: ^host.Assets) {
 			cache.terrain_mat = id
 		}
 	}
+	if cache.npc_mat == {} {
+		info := asset.MATERIAL_DEFAULTS
+		info.base_color = {0.16, 0.42, 0.68} // Vault-Tec blue accent for spawned NPCs
+		info.roughness = 0.65
+		if id, ok := host.assets_material_generate(assets, info); ok {
+			cache.npc_mat = id
+		}
+	}
 }
 
 @(private="file")
@@ -179,6 +187,8 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 
 	if tid := get_or_load_texture(cache, assets, diff_path, true); tid != {} {
 		info.maps.base_color.texture = tid
+	} else if info.base_color == {0, 0, 0} {
+		info.base_color = {0.42, 0.41, 0.40}
 	}
 	if nid := get_or_load_texture(cache, assets, nrm_path, false); nid != {} {
 		info.maps.normal.texture = nid
@@ -474,11 +484,16 @@ select_initial_world :: proc(
 		cache.origin_fo4.z = origin_z_sum / f32(origin_z_cnt)
 	}
 
-	// Queue static REFRs in active cells
+	// Queue static REFRs and nearby ACHR NPCs in active cells
 	for r, ri in cache.esm.refs {
 		if r.cell_id not_in active_set {continue}
-		if r.is_actor {continue}
 		if (r.flags & (port.RECORD_FLAG_DELETED | port.RECORD_FLAG_DISABLED)) != 0 {continue}
+		if r.is_actor {
+			if len(cache.pending_actors) < NPC_MAX_ACTIVE * 2 {
+				append(&cache.pending_actors, u32(ri))
+			}
+			continue
+		}
 		base_rec, bok := port.esm_find_by_id(&cache.esm, r.base_id)
 		if !bok || base_rec.model_path == "" {continue}
 		append(&cache.pending_refs, u32(ri))
@@ -589,6 +604,21 @@ f4_world_tick :: proc(
 		if wants_mesh_collider(norm) && cache.colliders_built < MAX_MESH_COLLIDERS {
 			core.commands_add(commands, e, phys.collider_mesh())
 			cache.colliders_built += 1
+		}
+		if base_rec.kind == port.TAG_DOOR || base_rec.kind == port.TAG_CONT || base_rec.kind == port.TAG_ACTI {
+			tag := F4_Ref_Tag{form_id = ref.form_id, base_id = ref.base_id}
+			lbl := base_rec.edid
+			if base_rec.full_id != 0 {
+				if s, sok := port.strings_lookup(&cache.strings, base_rec.full_id); sok && s != "" {lbl = s}
+			}
+			base.text_set(tag.label[:], lbl)
+			// Bind first VMAD script if present
+			vscratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
+			vscripts := make([dynamic]string, 0, 2, context.temp_allocator)
+			if port.esm_extract_vmad_scripts(&cache.esm, base_rec, &vscripts, &vscratch) > 0 {
+				base.text_set(tag.script_name[:], vscripts[0])
+			}
+			core.commands_add(commands, e, tag)
 		}
 		append(&cache.spawned_ents, e)
 		cache.refs_spawned += 1

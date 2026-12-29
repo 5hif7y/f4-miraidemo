@@ -23,7 +23,10 @@ TAG_QUST :: FourCC{'Q', 'U', 'S', 'T'}
 TAG_CONT :: FourCC{'C', 'O', 'N', 'T'}
 TAG_DOOR :: FourCC{'D', 'O', 'O', 'R'}
 TAG_ACTI :: FourCC{'A', 'C', 'T', 'I'}
+TAG_MISC :: FourCC{'M', 'I', 'S', 'C'}
+TAG_ALCH :: FourCC{'A', 'L', 'C', 'H'}
 TAG_KYWD :: FourCC{'K', 'Y', 'W', 'D'}
+TAG_VMAD :: FourCC{'V', 'M', 'A', 'D'}
 TAG_EDID :: FourCC{'E', 'D', 'I', 'D'}
 TAG_FULL :: FourCC{'F', 'U', 'L', 'L'}
 TAG_MODL :: FourCC{'M', 'O', 'D', 'L'}
@@ -272,6 +275,8 @@ parse_group_range :: proc(
 			tag == TAG_CONT ||
 			tag == TAG_DOOR ||
 			tag == TAG_ACTI ||
+			tag == TAG_MISC ||
+			tag == TAG_ALCH ||
 			tag == TAG_KYWD
 
 		if need_scan {
@@ -466,4 +471,45 @@ esm_decode_land_heights :: proc(
 		return true
 	}
 	return false
+}
+
+// Extracts attached Papyrus script names from a record's VMAD subrecord (FO4 v6 format).
+esm_extract_vmad_scripts :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	out: ^[dynamic]string,
+	scratch: ^[dynamic]u8,
+	allocator := context.temp_allocator,
+) -> int {
+	payload, ok := esm_record_payload(store, rec, scratch)
+	if !ok {return 0}
+
+	cur := subrecord_cursor(payload)
+	found := 0
+	for {
+		tag, data, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag != TAG_VMAD || len(data) < 6 {continue}
+
+		// VMAD header: version (u16), object_format (u16), script_count (u16)
+		script_count, _ := endian.get_u16(data[4:6], .Little)
+		pos := 6
+		for _ in 0..<int(script_count) {
+			if pos + 2 > len(data) {break}
+			slen, _ := endian.get_u16(data[pos:pos+2], .Little)
+			pos += 2
+			if slen == 0 || pos + int(slen) > len(data) {break}
+			sname := strings.clone(string(data[pos:pos+int(slen)]), allocator)
+			append(out, sname)
+			found += 1
+			pos += int(slen)
+			// Skip status byte + property count; stop safely if complex properties follow.
+			if pos + 3 > len(data) {break}
+			prop_count, _ := endian.get_u16(data[pos+1:pos+3], .Little)
+			pos += 3
+			if prop_count > 0 {break}
+		}
+		break
+	}
+	return found
 }

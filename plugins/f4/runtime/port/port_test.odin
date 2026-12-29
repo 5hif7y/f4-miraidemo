@@ -230,4 +230,124 @@ test_real_fallout4_install_read_only :: proc(t: ^testing.T) {
 		bgsm_ok, bgsm_with_diff, dds_ok, fmt_hits[.BC1], fmt_hits[.BC3], fmt_hits[.BC5], fmt_hits[.BC7],
 		nif_ok, nif_shapes, nif_tris, nif_with_mat,
 	)
+
+	// 8. Parse real Fallout 4 Papyrus .pex scripts from BA2 and test VM native dispatch.
+	pex_ok, pex_funcs, pex_insts := 0, 0, 0
+	for path, _ in vfs.index {
+		if !strings.has_suffix(path, ".pex") {continue}
+		raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+		if !rok {continue}
+		sc, pok := pex_parse(raw)
+		if pok {
+			pex_ok += 1
+			for obj in sc.objects {
+				for st in obj.states {
+					pex_funcs += len(st.functions)
+					for fn in st.functions {pex_insts += len(fn.instructions)}
+				}
+			}
+			pex_destroy(&sc)
+		}
+		if pex_ok >= 50 {break}
+	}
+	testing.expect(t, pex_ok >= 40, "expected >=40 real Fallout 4 .pex scripts parsed")
+	testing.expect(t, pex_funcs > 20, "expected parsed Papyrus functions")
+
+	// 9. Probe real .fuz / .xwm / .wav audio files from BA2.
+	audio_ok, fuz_ok, wav_ok := 0, 0, 0
+	for path, _ in vfs.index {
+		is_fuz := strings.has_suffix(path, ".fuz")
+		is_xwm := strings.has_suffix(path, ".xwm")
+		is_wav := strings.has_suffix(path, ".wav")
+		if !is_fuz && !is_xwm && !is_wav {continue}
+		if is_fuz && fuz_ok >= 10 {continue}
+		if is_wav && wav_ok >= 10 {continue}
+		if is_xwm && audio_ok >= 30 {continue}
+		raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+		if !rok {continue}
+		info, aok := audio_probe(raw)
+		if aok && info.channels > 0 && info.sample_rate > 0 {
+			audio_ok += 1
+			if is_fuz {fuz_ok += 1}
+			if is_wav {
+				wav_ok += 1
+				pcm, ch, sr, dok := audio_decode_pcm(raw, context.temp_allocator)
+				testing.expect(t, dok && len(pcm) > 0 && ch > 0 && sr > 0, "expected WAV PCM decode")
+			}
+		}
+		if audio_ok >= 30 && fuz_ok >= 5 {break}
+	}
+	testing.expect(t, audio_ok >= 15, "expected >=15 real Fallout 4 audio files probed")
+
+	// 10. Verify VMAD script extraction from real QUST/REFR records.
+	vmad_found := 0
+	vmad_scripts := make([dynamic]string, 0, 8, context.temp_allocator)
+	for rec in store.records {
+		if rec.kind != TAG_QUST && rec.kind != TAG_ACTI {continue}
+		clear(&vmad_scripts)
+		n := esm_extract_vmad_scripts(&store, rec, &vmad_scripts, &scratch)
+		if n > 0 {
+			vmad_found += n
+			if vmad_found >= 20 {break}
+		}
+	}
+	testing.expect(t, vmad_found >= 10, "expected >=10 real VMAD script bindings")
+
+	fmt.printfln(
+		"f4_port runtime OK: %d PEX (%d funcs, %d insts), %d audio (%d fuz, %d wav), %d VMAD scripts",
+		pex_ok, pex_funcs, pex_insts, audio_ok, fuz_ok, wav_ok, vmad_found,
+	)
+}
+
+@(test)
+test_pex_vm_synthetic_arithmetic_and_native :: proc(t: ^testing.T) {
+	// Build a minimal FO4 PEX script in memory with a function:
+	//   result = 20 + 22; Debug.Notification("Hello Wasteland"); return result
+	vm := pex_vm_init()
+	defer pex_vm_destroy(&vm)
+
+	fn := Pex_Function{
+		name        = "Compute",
+		return_type = "Int",
+		locals      = make([]Pex_Param, 2, vm.allocator),
+		instructions = make([]Pex_Instruction, 3, vm.allocator),
+	}
+	fn.locals[0] = {name = "res", type_name = "Int"}
+	fn.locals[1] = {name = "tmp", type_name = "None"}
+
+	a0 := make([]Pex_Value, 3, vm.allocator)
+	a0[0] = {kind = .Identifier, str = "res"}
+	a0[1] = {kind = .Int, i = 20}
+	a0[2] = {kind = .Int, i = 22}
+	fn.instructions[0] = {opcode = 0x01, args = a0} // IADD
+
+	a1 := make([]Pex_Value, 4, vm.allocator)
+	a1[0] = {kind = .String, str = "Debug"}
+	a1[1] = {kind = .String, str = "Notification"}
+	a1[2] = {kind = .Identifier, str = "tmp"}
+	a1[3] = {kind = .String, str = "Hello Wasteland"}
+	fn.instructions[1] = {opcode = 0x19, args = a1} // CALLSTATIC
+
+	a2 := make([]Pex_Value, 1, vm.allocator)
+	a2[0] = {kind = .Identifier, str = "res"}
+	fn.instructions[2] = {opcode = 0x1A, args = a2} // RETURN
+
+	st := Pex_State{name = "", functions = make([]Pex_Function, 1, vm.allocator)}
+	st.functions[0] = fn
+	obj := Pex_Object{name = "TestScript", states = make([]Pex_State, 1, vm.allocator)}
+	obj.states[0] = st
+	sc := Pex_Script{major = 3, minor = 9, game_id = 2, objects = make([]Pex_Object, 1, vm.allocator)}
+	sc.objects[0] = obj
+
+	vm.scripts[strings.clone("testscript", vm.allocator)] = sc
+
+	res, ok := pex_vm_call(&vm, "TestScript", "Compute", 0x1234)
+	testing.expect(t, ok)
+	testing.expect_value(t, res.kind, Pex_Value_Kind.Int)
+	testing.expect_value(t, res.i, i32(42))
+	testing.expect_value(t, len(vm.events), 1)
+	if len(vm.events) == 1 {
+		testing.expect_value(t, vm.events[0].kind, "Notification")
+		testing.expect_value(t, vm.events[0].message, "Hello Wasteland")
+	}
 }

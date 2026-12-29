@@ -1,6 +1,7 @@
 package f4
 
 import "core:fmt"
+import mixer "mirai:audio"
 import "mirai:core"
 import "mirai:host"
 import render "mirai:engine/render"
@@ -26,30 +27,39 @@ F4_Cache :: struct {
 	vfs:           port.VFS,
 	strings:       port.Strings_Table,
 	esm:           port.Form_Store,
+	vm:            port.Pex_VM,
 	// World streaming & GPU asset caches
-	world_ready:   bool,
-	origin_fo4:    [3]f32,
-	world_id:      u32,
-	center_gx:     i32,
-	center_gy:     i32,
-	active_cells:  [dynamic]u32,
-	pending_refs:  [dynamic]u32, // indices into esm.refs waiting to spawn
-	pending_lands: [dynamic]u32, // indices into esm.lands waiting to build
-	spawned_ents:  [dynamic]core.Entity,
-	tex_ids:       map[string]base.Asset_Id,
-	mat_ids:       map[string]base.Asset_Id,
-	mesh_ids:      map[string]base.Asset_Id,
-	fallback_mat:  base.Asset_Id,
-	terrain_mat:     base.Asset_Id,
+	world_ready:    bool,
+	player_spawned: bool,
+	sound_ready:    bool,
+	origin_fo4:     [3]f32,
+	world_id:       u32,
+	center_gx:      i32,
+	center_gy:      i32,
+	active_cells:   [dynamic]u32,
+	pending_refs:   [dynamic]u32, // indices into esm.refs waiting to spawn
+	pending_actors: [dynamic]u32, // indices into esm.refs (ACHR) waiting to spawn
+	pending_lands:  [dynamic]u32, // indices into esm.lands waiting to build
+	spawned_ents:   [dynamic]core.Entity,
+	tex_ids:        map[string]base.Asset_Id,
+	mat_ids:        map[string]base.Asset_Id,
+	mesh_ids:       map[string]base.Asset_Id,
+	fallback_mat:   base.Asset_Id,
+	terrain_mat:    base.Asset_Id,
+	npc_mat:        base.Asset_Id,
+	sound_ui:       mixer.Sound,
+	sound_fire:     mixer.Sound,
 	meshes_built:    i32,
 	refs_spawned:    i32,
 	lands_built:     i32,
 	colliders_built: i32,
+	npcs_spawned:    i32,
 }
 
 f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.active_cells)
 	delete(cache.pending_refs)
+	delete(cache.pending_actors)
 	delete(cache.pending_lands)
 	delete(cache.spawned_ents)
 	for k, _ in cache.tex_ids {delete(k)}
@@ -58,6 +68,7 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.mat_ids)
 	for k, _ in cache.mesh_ids {delete(k)}
 	delete(cache.mesh_ids)
+	port.pex_vm_destroy(&cache.vm)
 	port.esm_destroy(&cache.esm)
 	port.strings_destroy(&cache.strings)
 	port.vfs_destroy(&cache.vfs)
@@ -119,6 +130,7 @@ f4_bootstrap :: proc(
 			if esm, eok := port.esm_load_file(esm_path); eok {
 				cache.esm = esm
 			}
+			cache.vm = port.pex_vm_init()
 			fmt.printfln("[f4] mounted %s: %d BA2s, %d ESM records, assets=%v", found, len(cache.vfs.archives), len(cache.esm.records), assets != nil)
 		}
 	}
