@@ -430,10 +430,24 @@ select_initial_world :: proc(
 
 	target_cell: port.Cell_Info
 	found := false
-	if rec, ok := port.esm_find_by_edid(&cache.esm, desired); ok && rec.kind == port.TAG_CELL {
-		if cidx, cok := cache.esm.cell_by_id[rec.form_id]; cok {
-			target_cell = cache.esm.cells[cidx]
-			found = true
+	if cache.has_fos && cache.fos.has_player_loc {
+		// Locate exact exterior cell matching the imported .fos savegame
+		for c in cache.esm.cells {
+			if c.is_interior {continue}
+			if (cache.fos.worldspace_id == 0 || c.world_id == cache.fos.worldspace_id) &&
+				c.grid_x == cache.fos.cell_grid_x && c.grid_y == cache.fos.cell_grid_y {
+				target_cell = c
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		if rec, ok := port.esm_find_by_edid(&cache.esm, desired); ok && rec.kind == port.TAG_CELL {
+			if cidx, cok := cache.esm.cell_by_id[rec.form_id]; cok {
+				target_cell = cache.esm.cells[cidx]
+				found = true
+			}
 		}
 	}
 	if !found {
@@ -499,6 +513,9 @@ select_initial_world :: proc(
 	}
 	if origin_z_cnt > 0 {
 		cache.origin_fo4.z = origin_z_sum / f32(origin_z_cnt)
+	}
+	if cache.has_fos && cache.fos.has_player_loc {
+		cache.origin_fo4 = cache.fos.player_pos
 	}
 
 	// Queue static REFRs and nearby ACHR NPCs in active cells

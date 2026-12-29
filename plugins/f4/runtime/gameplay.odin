@@ -191,9 +191,13 @@ spawn_player_if_needed :: proc(
 	}
 	cache.player_spawned = true
 
+	spawn_pos := [3]f32{0, 2.5, 8.0}
+	if cache.has_fos && cache.fos.has_player_loc {
+		spawn_pos = {0, 1.5, 0} // floating origin is centered directly on saved player_pos
+	}
 	e := core.commands_create(commands)
 	core.commands_add(commands, e, core.Transform{
-		position = {0, 2.5, 8.0},
+		position = spawn_pos,
 		rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
 		scale    = {1, 1, 1},
 	})
@@ -440,7 +444,11 @@ f4_gameplay_tick :: proc(
 			hud.vats_active = p.vats_active
 			hud.npc_count = i32(core.count(npcs))
 			base.text_set(hud.interact_prompt[:], prompt)
-			base.text_set(hud.location[:], "Sanctuary Hills")
+			loc_name := "Sanctuary Hills"
+			if cache.has_fos && cache.fos.player_location != "" {
+				loc_name = cache.fos.player_location
+			}
+			base.text_set(hud.location[:], loc_name)
 			if !cache.hud_inv_built {
 				if inv, iok := core.get(inventories, pe); iok {
 					sb := strings.builder_make(context.temp_allocator)

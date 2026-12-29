@@ -1,6 +1,7 @@
 package f4
 
 import "core:fmt"
+import "core:os"
 import mixer "mirai:audio"
 import "mirai:core"
 import "mirai:host"
@@ -28,6 +29,8 @@ F4_Cache :: struct {
 	strings:       port.Strings_Table,
 	esm:           port.Form_Store,
 	vm:            port.Pex_VM,
+	has_fos:       bool,
+	fos:           port.FOS_Save,
 	// World streaming & GPU asset caches
 	world_ready:    bool,
 	player_spawned: bool,
@@ -69,6 +72,7 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.mat_ids)
 	for k, _ in cache.mesh_ids {delete(k)}
 	delete(cache.mesh_ids)
+	port.fos_destroy(&cache.fos)
 	port.pex_vm_destroy(&cache.vm)
 	port.esm_destroy(&cache.esm)
 	port.strings_destroy(&cache.strings)
@@ -136,6 +140,20 @@ f4_bootstrap :: proc(
 				fmt.printfln("[f4] failed to load %s", esm_path)
 			}
 			cache.vm = port.pex_vm_init()
+			if save_path := os.get_env("F4_SAVE", context.temp_allocator); save_path != "" {
+				if fos, fok := port.fos_load_file(save_path); fok {
+					cache.fos = fos
+					cache.has_fos = true
+					fmt.printfln(
+						"[f4] imported .fos save: player='%s' lv=%d loc='%s' world=0x%08x cell=(%d,%d) pos=(%.1f,%.1f,%.1f) changeforms=%d",
+						fos.player_name, fos.player_level, fos.player_location,
+						fos.worldspace_id, fos.cell_grid_x, fos.cell_grid_y,
+						fos.player_pos.x, fos.player_pos.y, fos.player_pos.z, fos.change_form_count,
+					)
+				} else {
+					fmt.printfln("[f4] failed to import .fos save: %s", save_path)
+				}
+			}
 			fmt.printfln("[f4] mounted %s: %d BA2s, %d ESM records, assets=%v", found, len(cache.vfs.archives), len(cache.esm.records), assets != nil)
 		}
 	}
