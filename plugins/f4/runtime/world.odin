@@ -3,6 +3,7 @@ package f4
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
+import "core:slice"
 import "core:strings"
 import ctime "core:time"
 import "mirai:asset"
@@ -23,8 +24,8 @@ FO4_LAND_STEP_UNITS :: f32(128.0) // 4096 / 32
 MAX_NEW_MESHES_PER_TICK :: 1
 MAX_SPAWN_REFS_PER_TICK :: 32
 MAX_LANDS_PER_TICK :: 1
-MAX_MESH_COLLIDERS :: 512
-STREAM_TIME_BUDGET :: 4 * ctime.Millisecond
+MAX_MESH_COLLIDERS :: 128
+STREAM_TIME_BUDGET :: 2 * ctime.Millisecond
 TEXTURE_MAX_DIM :: 512
 
 @(private="file")
@@ -138,6 +139,7 @@ get_or_load_texture :: proc(cache: ^F4_Cache, assets: ^host.Assets, path: string
 			can_direct := false
 			#partial switch fmt_dds {
 			case .BC1: direct_fmt = .BC1; can_direct = true
+			case .BC3: direct_fmt = .BC3; can_direct = true
 			case .BC5: direct_fmt = .BC5; can_direct = true
 			case .BC7: direct_fmt = .BC7; can_direct = true
 			case .RGBA8: direct_fmt = .RGBA8; can_direct = true
@@ -519,6 +521,8 @@ select_initial_world :: proc(
 	}
 
 	// Queue static REFRs and nearby ACHR NPCs in active cells
+	Ref_Dist :: struct {idx: u32, d2: f32}
+	ref_dists := make([dynamic]Ref_Dist, 0, 1024, context.temp_allocator)
 	for r, ri in cache.esm.refs {
 		if r.cell_id not_in active_set {continue}
 		if (r.flags & (port.RECORD_FLAG_DELETED | port.RECORD_FLAG_DISABLED)) != 0 {continue}
@@ -530,8 +534,15 @@ select_initial_world :: proc(
 		}
 		base_rec, bok := port.esm_find_by_id(&cache.esm, r.base_id)
 		if !bok || base_rec.model_path == "" {continue}
-		append(&cache.pending_refs, u32(ri))
+		dx := r.pos.x - cache.origin_fo4.x
+		dy := r.pos.y - cache.origin_fo4.y
+		dz := r.pos.z - cache.origin_fo4.z
+		append(&ref_dists, Ref_Dist{idx = u32(ri), d2 = dx*dx + dy*dy + dz*dz})
 	}
+	// Sort descending by distance so backward scan in f4_world_tick spawns closest refs first
+	slice.sort_by(ref_dists[:], proc(a, b: Ref_Dist) -> bool {return a.d2 > b.d2})
+	reserve(&cache.pending_refs, len(ref_dists))
+	for rd in ref_dists {append(&cache.pending_refs, rd.idx)}
 }
 
 @(private="file")

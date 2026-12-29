@@ -1,7 +1,6 @@
 package f4_port
 
 import "base:runtime"
-import "core:compress/deflate"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:os"
@@ -372,12 +371,13 @@ ba2_extract_entry :: proc(ar: ^BA2_Archive, entry_idx: u32, allocator := context
 		if n, rerr := os.read_at(f, packed, i64(e.offset)); rerr != nil || n != int(e.packed_size) {
 			return nil, false
 		}
-		dyn := make([dynamic]u8, 0, int(e.unpacked_size), allocator)
-		if derr := deflate.decompress_zlib(&dyn, packed, int(e.unpacked_size), allocator = allocator); derr != nil {
-			delete(dyn)
+		buf := make([]u8, int(e.unpacked_size), allocator)
+		got_n, zok := zlib_decompress_into_slice(buf, packed)
+		if !zok {
+			delete(buf, allocator)
 			return nil, false
 		}
-		return dyn[:], true
+		return buf[:got_n], true
 	}
 
 	// DX10 texture: concatenate chunks from the first chunk whose mip fits max_dim.
@@ -438,13 +438,10 @@ ba2_extract_entry :: proc(ar: ^BA2_Archive, entry_idx: u32, allocator := context
 				delete(result, allocator)
 				return nil, false
 			}
-			tmp := make([dynamic]u8, 0, int(ch.unpacked_size), context.temp_allocator)
-			if derr := deflate.decompress_zlib(&tmp, packed, int(ch.unpacked_size), allocator = context.temp_allocator); derr != nil {
+			if _, zok := zlib_decompress_into_slice(result[dst_off:dst_off+int(ch.unpacked_size)], packed); !zok {
 				delete(result, allocator)
 				return nil, false
 			}
-			copy_n := min(len(tmp), int(ch.unpacked_size))
-			copy(result[dst_off:dst_off+copy_n], tmp[:copy_n])
 		}
 		dst_off += int(ch.unpacked_size)
 	}

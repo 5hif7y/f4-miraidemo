@@ -1,7 +1,6 @@
 package f4_port
 
 import "base:runtime"
-import "core:compress/deflate"
 import "core:encoding/endian"
 import "core:os"
 import "core:strings"
@@ -193,8 +192,7 @@ esm_record_payload :: proc(
 	}
 	if len(raw_slice) < 4 {return nil, false}
 	unpacked := int(get_u32le(raw_slice, 0))
-	clear(scratch)
-	if err := deflate.decompress_zlib(scratch, raw_slice[4:], unpacked, allocator = scratch.allocator); err != nil {
+	if !zlib_decompress_into_dyn(scratch, raw_slice[4:], unpacked) {
 		return nil, false
 	}
 	return scratch[:], true
