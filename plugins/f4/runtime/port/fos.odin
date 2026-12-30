@@ -24,8 +24,9 @@ FOS_Save :: struct {
 	player_pos:        [3]f32,
 	player_rot:        [3]f32,
 	player_female:     bool,
-	player_ref_ids:    []u32, // unique FormIDs referenced in PlayerRef ChangeForm (equipped gear/items)
-	game_hour:         f32,
+	player_ref_ids:      []u32, // unique FormIDs referenced in PlayerRef ChangeForm (inventory/gear)
+	actor_state_ref_ids: []u32, // FormIDs referenced in PlayerRef Actor Process / active equipment section
+	game_hour:           f32,
 	change_form_count: u32,
 	has_player_loc:    bool,
 	has_player_rot:    bool,
@@ -276,7 +277,7 @@ fos_parse :: proc(data: []u8, allocator := context.allocator) -> (save: FOS_Save
 						save.player_rot = {rx, ry, rz}
 						save.has_player_rot = true
 					}
-					// Scan PlayerRef ChangeForm for referenced FormIDs (used to resolve equipped ARMO gear)
+					// Scan PlayerRef ChangeForm for inventory FormIDs (27..6000) and Actor Process active weapon/state FormIDs (6000..end)
 					if len(unpacked) > 32 {
 						seen := make(map[u32]bool, 1024, context.temp_allocator)
 						refs := make([dynamic]u32, 0, 1024, allocator)
@@ -290,6 +291,23 @@ fos_parse :: proc(data: []u8, allocator := context.allocator) -> (save: FOS_Save
 							}
 						}
 						save.player_ref_ids = refs[:]
+
+						if len(unpacked) > 6010 {
+							seen_st := make(map[u32]bool, 64, context.temp_allocator)
+							st_refs := make([dynamic]u32, 0, 32, allocator)
+							for i := 6000; i < len(unpacked) - 7; i += 1 {
+								// Active equipped item slots in Actor Process are followed by a zero u32 marker
+								if unpacked[i+3] == 0 && unpacked[i+4] == 0 && unpacked[i+5] == 0 && unpacked[i+6] == 0 {
+									fid := fos_decode_ref_id(unpacked[i], unpacked[i+1], unpacked[i+2], form_id_array)
+									if fid >= 0x0001_0000 && fid <= 0x0025_0000 && !seen_st[fid] {
+										seen_st[fid] = true
+										append(&st_refs, fid)
+										if len(st_refs) >= 64 {break}
+									}
+								}
+							}
+							save.actor_state_ref_ids = st_refs[:]
+						}
 					}
 				}
 				break
@@ -319,5 +337,6 @@ fos_destroy :: proc(save: ^FOS_Save) {
 	for p in save.plugins {delete(p, alloc)}
 	delete(save.plugins, alloc)
 	delete(save.player_ref_ids, alloc)
+	delete(save.actor_state_ref_ids, alloc)
 	save^ = {}
 }

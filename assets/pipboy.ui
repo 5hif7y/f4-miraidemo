@@ -1,0 +1,260 @@
+{
+  "version": 1,
+  "id": "f4000000000000000000000000000003",
+  "tokens": {
+    "pip_green": "#18ff76f5",
+    "pip_bright": "#8cffbaff",
+    "pip_dim": "#18ff769c",
+    "pip_stroke": "#18ff76d8",
+    "pip_screen": "#04160af0",
+    "pip_bezel": "#020b05f5",
+    "pip_ink": "#021006ff",
+    "scrim": "#010603a8"
+  },
+  "styles": {
+    "pb_scrim": {
+      "width": "100%",
+      "height": "100%",
+      "fill": "scrim",
+      "backdrop_blur": 8,
+      "align_x": "center",
+      "align_y": "center"
+    },
+    "pb_bezel": {
+      "width": 780,
+      "fill": "pip_bezel",
+      "stroke": "pip_stroke",
+      "border": 3,
+      "radius": 10,
+      "padding": 14,
+      "direction": "column",
+      "gap": 10
+    },
+    "pb_crt": {
+      "width": "grow",
+      "fill": "pip_screen",
+      "stroke": "pip_stroke",
+      "border": 1,
+      "padding": [20, 16],
+      "direction": "column",
+      "gap": 12,
+      "program": "Ui_Phosphor",
+      "program_values": [0.32, 220, 0.22, 0.35]
+    },
+    "pb_tabs": {
+      "width": "grow",
+      "direction": "row",
+      "gap": 8
+    },
+    "pb_tab": {
+      "width": "grow",
+      "height": 34,
+      "fill": "#06200eb0",
+      "stroke": "#18ff7666",
+      "border": 1,
+      "size": 16,
+      "font": "semibold",
+      "color": "pip_dim",
+      "text_x": "center",
+      "text_y": "center",
+      "selected": {
+        "fill": "pip_green",
+        "color": "pip_ink",
+        "stroke": "pip_bright",
+        "border": 2
+      },
+      "hover": {
+        "fill": "#146e38d0",
+        "color": "pip_bright"
+      },
+      "focus": {
+        "stroke": "pip_bright",
+        "border": 2
+      }
+    },
+    "pb_rule": {
+      "width": "grow",
+      "height": 2,
+      "fill": "pip_stroke"
+    },
+    "pb_hdr": {
+      "size": 20,
+      "font": "semibold",
+      "color": "pip_green"
+    },
+    "pb_line": {
+      "size": 15,
+      "color": "pip_green"
+    },
+    "pb_bright": {
+      "size": 15,
+      "font": "semibold",
+      "color": "pip_bright"
+    },
+    "pb_dim": {
+      "size": 13,
+      "color": "pip_dim"
+    },
+    "pb_btn": {
+      "width": "grow",
+      "height": 34,
+      "padding": [12, 6],
+      "fill": "#082410a0",
+      "stroke": "#18ff7655",
+      "border": 1,
+      "size": 14,
+      "font": "semibold",
+      "color": "pip_green",
+      "text_x": "start",
+      "text_y": "center",
+      "hover": {
+        "fill": "pip_green",
+        "color": "pip_ink"
+      },
+      "focus": {
+        "extends": "hover"
+      }
+    },
+    "pb_footer": {
+      "width": "grow",
+      "direction": "row",
+      "gap": 18,
+      "align_y": "center"
+    }
+  },
+  "nodes": [
+    {
+      "name": "pipboy_root",
+      "kind": "Box",
+      "style": "pb_scrim",
+      "bind_visible": "F4_PipBoy.open",
+      "children": [
+        {
+          "name": "pipboy_bezel",
+          "kind": "Box",
+          "style": "pb_bezel",
+          "children": [
+            {
+              "name": "pipboy_crt",
+              "kind": "Box",
+              "style": "pb_crt",
+              "children": [
+                {
+                  "name": "tab_bar",
+                  "kind": "Box",
+                  "style": "pb_tabs",
+                  "children": [
+                    {"name": "tab_stat", "kind": "Button", "style": "pb_tab", "text": "STAT", "bind_selected": "F4_PipBoy.tab == 0", "set": {"F4_PipBoy.tab": 0}},
+                    {"name": "tab_inv", "kind": "Button", "style": "pb_tab", "text": "INV", "bind_selected": "F4_PipBoy.tab == 1", "set": {"F4_PipBoy.tab": 1}},
+                    {"name": "tab_data", "kind": "Button", "style": "pb_tab", "text": "DATA", "bind_selected": "F4_PipBoy.tab == 2", "set": {"F4_PipBoy.tab": 2}},
+                    {"name": "tab_map", "kind": "Button", "style": "pb_tab", "text": "MAP", "bind_selected": "F4_PipBoy.tab == 3", "set": {"F4_PipBoy.tab": 3}},
+                    {"name": "tab_radio", "kind": "Button", "style": "pb_tab", "text": "RADIO", "bind_selected": "F4_PipBoy.tab == 4", "set": {"F4_PipBoy.tab": 4}}
+                  ]
+                },
+                {"name": "pb_rule_top", "kind": "Box", "style": "pb_rule"},
+                {
+                  "name": "pb_pages",
+                  "kind": "Switcher",
+                  "width": "grow",
+                  "bind_value": "F4_PipBoy.tab",
+                  "children": [
+                    {
+                      "name": "STAT",
+                      "kind": "Box",
+                      "width": "grow",
+                      "direction": "column",
+                      "gap": 8,
+                      "children": [
+                        {"name": "st_name", "kind": "Text", "style": "pb_hdr", "text": "{F4_PipBoy.player_name}"},
+                        {"name": "st_lvl", "kind": "Text", "style": "pb_bright", "text": "{F4_PipBoy.level_text}"},
+                        {"name": "st_loc", "kind": "Text", "style": "pb_line", "text": "LOCATION: {F4_PipBoy.loc_text}"},
+                        {"name": "st_time", "kind": "Text", "style": "pb_line", "text": "TIME: {F4_PipBoy.time_text}"},
+                        {"name": "st_special", "kind": "Text", "style": "pb_bright", "text": "{F4_PipBoy.special_text}"},
+                        {"name": "st_gear", "kind": "Text", "style": "pb_dim", "text": "EQUIPPED: {F4_PipBoy.gear_summary}"},
+                        {"name": "st_btn_stim", "kind": "Button", "style": "pb_btn", "text": "[USE] STIMPAK (+35 HP)", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "UseStimpak"}}
+                      ]
+                    },
+                    {
+                      "name": "INV",
+                      "kind": "Box",
+                      "width": "grow",
+                      "direction": "column",
+                      "gap": 6,
+                      "flags": ["Wrap_Y"],
+                      "children": [
+                        {"name": "inv_hdr", "kind": "Text", "style": "pb_hdr", "text": "INVENTORY & EQUIPPED GEAR"},
+                        {"name": "inv_0", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv0}", "bind_visible": "F4_PipBoy.inv_count >= 1", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "UseItem0"}},
+                        {"name": "inv_1", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv1}", "bind_visible": "F4_PipBoy.inv_count >= 2", "set": {"F4_PipBoy.action": "UseItem1"}},
+                        {"name": "inv_2", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv2}", "bind_visible": "F4_PipBoy.inv_count >= 3", "set": {"F4_PipBoy.action": "UseItem2"}},
+                        {"name": "inv_3", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv3}", "bind_visible": "F4_PipBoy.inv_count >= 4", "set": {"F4_PipBoy.action": "UseItem3"}},
+                        {"name": "inv_4", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv4}", "bind_visible": "F4_PipBoy.inv_count >= 5", "set": {"F4_PipBoy.action": "UseItem4"}},
+                        {"name": "inv_5", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv5}", "bind_visible": "F4_PipBoy.inv_count >= 6", "set": {"F4_PipBoy.action": "UseItem5"}}
+                      ]
+                    },
+                    {
+                      "name": "DATA",
+                      "kind": "Box",
+                      "width": "grow",
+                      "direction": "column",
+                      "gap": 8,
+                      "children": [
+                        {"name": "dt_hdr", "kind": "Text", "style": "pb_hdr", "text": "QUESTS & GENERAL STATS"},
+                        {"name": "dt_q1", "kind": "Text", "style": "pb_bright", "text": "> [ACTIVE] THE FIRST STEP — CLEAR CORVEGA ASSEMBLY PLANT"},
+                        {"name": "dt_q2", "kind": "Text", "style": "pb_line", "text": "  [DONE]   OUT OF TIME — EXPLORE SANCTUARY HILLS"},
+                        {"name": "dt_stats", "kind": "Text", "style": "pb_line", "text": "{F4_PipBoy.stats_text}"},
+                        {"name": "dt_world", "kind": "Text", "style": "pb_dim", "text": "{F4_PipBoy.world_stats}"}
+                      ]
+                    },
+                    {
+                      "name": "MAP",
+                      "kind": "Box",
+                      "width": "grow",
+                      "direction": "column",
+                      "gap": 8,
+                      "flags": ["Wrap_Y"],
+                      "children": [
+                        {"name": "mp_hdr", "kind": "Text", "style": "pb_hdr", "text": "COMMONWEALTH MAP & FAST TRAVEL"},
+                        {"name": "mp_coords", "kind": "Text", "style": "pb_bright", "text": "{F4_PipBoy.coords_text}"},
+                        {"name": "mp_cell", "kind": "Text", "style": "pb_line", "text": "{F4_PipBoy.cell_text}"},
+                        {"name": "mp_corvega", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] CORVEGA ASSEMBLY PLANT (SAVE 5)", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "TravelCorvega"}},
+                        {"name": "mp_sanc", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] SANCTUARY HILLS", "set": {"F4_PipBoy.action": "TravelSanctuary"}},
+                        {"name": "mp_v111", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] VAULT 111 EXTERIOR", "set": {"F4_PipBoy.action": "TravelVault111"}}
+                      ]
+                    },
+                    {
+                      "name": "RADIO",
+                      "kind": "Box",
+                      "width": "grow",
+                      "direction": "column",
+                      "gap": 8,
+                      "flags": ["Wrap_Y"],
+                      "children": [
+                        {"name": "rd_hdr", "kind": "Text", "style": "pb_hdr", "text": "PIP-BOY RADIO RECEIVER"},
+                        {"name": "rd_status", "kind": "Text", "style": "pb_bright", "text": "{F4_PipBoy.radio_status}"},
+                        {"name": "rd_dcr", "kind": "Button", "style": "pb_btn", "text": "DIAMOND CITY RADIO", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "RadioDCR"}},
+                        {"name": "rd_cls", "kind": "Button", "style": "pb_btn", "text": "CLASSICAL RADIO", "set": {"F4_PipBoy.action": "RadioClassical"}},
+                        {"name": "rd_off", "kind": "Button", "style": "pb_btn", "text": "SIGNAL OFF", "set": {"F4_PipBoy.action": "RadioOff"}}
+                      ]
+                    }
+                  ]
+                },
+                {"name": "pb_rule_bot", "kind": "Box", "style": "pb_rule"},
+                {
+                  "name": "pb_footer",
+                  "kind": "Box",
+                  "style": "pb_footer",
+                  "children": [
+                    {"name": "ft_hp", "kind": "Text", "style": "pb_bright", "text": "{F4_PipBoy.hp_text}"},
+                    {"name": "ft_ap", "kind": "Text", "style": "pb_bright", "text": "{F4_PipBoy.ap_text}"},
+                    {"name": "ft_msg", "kind": "Text", "style": "pb_dim", "text": "{F4_PipBoy.status_msg}"},
+                    {"name": "ft_close", "kind": "Button", "style": "pb_tab", "width": 140, "text": "[TAB] CLOSE", "set": {"F4_PipBoy.action": "Close"}}
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

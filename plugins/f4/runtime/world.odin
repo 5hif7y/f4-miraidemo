@@ -11,6 +11,7 @@ import "mirai:core"
 import gui "mirai:engine/gui"
 import render "mirai:engine/render"
 import "mirai:host"
+import gpu "mirai:render"
 import "mirai:std/base"
 import mg "mirai:std/geom"
 import mm "mirai:std/math"
@@ -73,7 +74,7 @@ fo4_to_mirai_pos :: #force_inline proc(p, origin: [3]f32) -> [3]f32 {
 	return {d.x, d.z, -d.y}
 }
 
-@(private="file")
+@(private="package")
 fo4_to_mirai_vec :: #force_inline proc(v: [3]f32) -> [3]f32 {
 	return {v.x, v.z, -v.y}
 }
@@ -224,7 +225,7 @@ get_or_load_smooth_spec_texture :: proc(
 	return id
 }
 
-@(private="file")
+@(private="package")
 get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port.NIF_Shape) -> base.Asset_Id {
 	key := shape.material_path
 	if key == "" {key = shape.diffuse_tex}
@@ -789,6 +790,28 @@ ensure_default_scene_rig :: proc(
 		core.commands_add(commands, e_hud, core.Transient{})
 		core.commands_add(commands, e_hud, gui.UI_Screen{asset = hud_id})
 	}
+	if pb_id, pok := base.asset_id_parse(F4_PIPBOY_UI_HEX); pok {
+		e_pb := core.commands_create(commands)
+		core.commands_add(commands, e_pb, core.Transient{})
+		core.commands_add(commands, e_pb, gui.UI_Screen{
+			asset = pb_id,
+			order = 10,
+			input = .Modal,
+			back  = true,
+			pause = true,
+		})
+	}
+	if menu_id, mok := base.asset_id_parse(F4_MENU_UI_HEX); mok {
+		e_menu := core.commands_create(commands)
+		core.commands_add(commands, e_menu, core.Transient{})
+		core.commands_add(commands, e_menu, gui.UI_Screen{
+			asset = menu_id,
+			order = 20,
+			input = .Modal,
+			back  = true,
+			pause = true,
+		})
+	}
 
 	// Replace any scene-default Camera entity so FOV matches Fallout 4 (~52 deg vertical = 80 deg horizontal at 16:9).
 	if cameras != nil && core.count(cameras) > 0 {
@@ -874,10 +897,26 @@ spawn_player_visuals :: proc(
 		append(&paths, female ? "meshes/clothes/vault111suit/femalevault111suit.nif" : "meshes/clothes/vault111suit/vault111suit.nif")
 	}
 
+	has_skel := f4_ensure_player_skeleton(cache)
 	budget := 20
 	for p in paths {
-		mesh_id, ready := get_or_load_nif_mesh(cache, assets, p, &budget)
-		if !ready || mesh_id == {} {continue}
+		mesh_id: base.Asset_Id
+		infs: []gpu.Skin_Influence
+		bones: []F4_Skin_Bone_Ref
+		skinned := false
+		if has_skel {
+			if mid, si, sb, sok := load_player_skinned_mesh(cache, assets, p); sok {
+				mesh_id = mid
+				infs = si
+				bones = sb
+				skinned = true
+			}
+		}
+		if !skinned {
+			mid, ready := get_or_load_nif_mesh(cache, assets, p, &budget)
+			if !ready || mid == {} {continue}
+			mesh_id = mid
+		}
 		e := core.commands_create(commands)
 		core.commands_add(commands, e, core.Transient{})
 		core.commands_add(commands, e, core.Transform{
@@ -892,9 +931,17 @@ spawn_player_visuals :: proc(
 		})
 		append(&cache.player_visual_ents, e)
 		append(&cache.spawned_ents, e)
-		fmt.printfln("[f4] player gear: %s", p)
+		if skinned {
+			append(&cache.player_skins, F4_Player_Skin_Entry{
+				entity     = e,
+				mesh_id    = mesh_id,
+				influences = infs,
+				bones      = bones,
+			})
+		}
+		fmt.printfln("[f4] player gear: %s (skinned=%v, bones=%d)", p, skinned, len(bones))
 	}
-	fmt.printfln("[f4] spawned player character visuals: %d equipped meshes (female=%v)", len(cache.player_visual_ents), female)
+	fmt.printfln("[f4] spawned player character visuals: %d equipped meshes (female=%v, skinned=%d)", len(cache.player_visual_ents), female, len(cache.player_skins))
 }
 
 f4_world_tick :: proc(

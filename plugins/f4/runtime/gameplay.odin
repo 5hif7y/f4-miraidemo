@@ -79,6 +79,7 @@ F4_HUD :: struct {
 	health_pct:        f32,
 	ap_pct:            f32,
 	ammo:              i32,
+	hide_hud:          bool,
 	pipboy_open:       bool,
 	vats_active:       bool,
 	npc_count:         i32,
@@ -92,11 +93,12 @@ F4_HUD :: struct {
 // Frame-to-fixed bridge for game actions (Fire, Reload, Interact, PipBoy, Vats).
 @(storage,life="transient",shared)
 F4_Action_Queue :: struct {
-	fire:     bool,
-	reload:   bool,
-	interact: bool,
-	pipboy:   bool,
-	vats:     bool,
+	fire:          bool,
+	reload:        bool,
+	interact:      bool,
+	pipboy:        bool,
+	vats:          bool,
+	camera_toggle: bool,
 }
 
 @(private="file")
@@ -341,6 +343,7 @@ f4_gameplay_tick :: proc(
 		right := [3]f32{math.cos(p.yaw), 0, -math.sin(p.yaw)}
 		wish := linalg.normalize0(fwd * mv.y + right * mv.x) * PLAYER_WALK_SPEED
 		if p.pipboy_open {wish = {}}
+		cache.player_speed = linalg.length(wish)
 
 		if cm := core.edit(char_moves, pe); cm != nil {
 			cm.value.ground = {velocity = wish, force = 1800}
@@ -457,6 +460,7 @@ f4_gameplay_tick :: proc(
 			if p.ammo > 0 {
 				p.ammo -= 1
 				p.shots_fired += 1
+				cache.fire_anim = 0.25
 				if m != nil && cache.sound_fire != {} {
 					mixer.voice_play(m, cache.sound_fire)
 				}

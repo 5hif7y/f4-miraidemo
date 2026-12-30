@@ -24,6 +24,25 @@ NIF_Transform :: struct {
 	scale:       f32,
 }
 
+NIF_Skin_Bone :: struct {
+	name:           string,
+	inv_bind_rot:   matrix[3, 3]f32,
+	inv_bind_trans: [3]f32,
+	inv_bind_scale: f32,
+}
+
+NIF_Skeleton_Bone :: struct {
+	name:        string,
+	parent:      i32, // -1 for root
+	local_xform: NIF_Transform,
+	bind_world:  NIF_Transform,
+}
+
+NIF_Skeleton :: struct {
+	bones:   []NIF_Skeleton_Bone,
+	by_name: map[string]i32,
+}
+
 NIF_Shape :: struct {
 	name:          string,
 	material_path: string, // .bgsm / .bgem if present on shader property
@@ -39,6 +58,9 @@ NIF_Shape :: struct {
 	normals:       [][3]f32,
 	uvs:           [][2]f32,
 	indices:       []u32,
+	skin_joints:   [][4]u8,
+	skin_weights:  [][4]u8,
+	skin_bones:    []NIF_Skin_Bone,
 }
 
 NIF_Model :: struct {
@@ -60,9 +82,20 @@ nif_destroy :: proc(m: ^NIF_Model, allocator := context.allocator) {
 		delete(s.normals, allocator)
 		delete(s.uvs, allocator)
 		delete(s.indices, allocator)
+		delete(s.skin_joints, allocator)
+		delete(s.skin_weights, allocator)
+		for &b in s.skin_bones {delete(b.name, allocator)}
+		delete(s.skin_bones, allocator)
 	}
 	delete(m.shapes)
 	m^ = {}
+}
+
+nif_skeleton_destroy :: proc(sk: ^NIF_Skeleton, allocator := context.allocator) {
+	for &b in sk.bones {delete(b.name, allocator)}
+	delete(sk.bones, allocator)
+	delete(sk.by_name)
+	sk^ = {}
 }
 
 @(private="file")
@@ -448,7 +481,7 @@ parse_trishape :: proc(
 	for _ in 0 ..< 4 {_, _ = nr_f32(&r)}
 
 	// Skin, ShaderProperty, AlphaProperty
-	if _, ok := nr_i32(&r); !ok {return} // skin
+	skin_idx, ok_sk := nr_i32(&r); if !ok_sk {return}
 	shader_idx, ok_sh := nr_i32(&r); if !ok_sh {return}
 	alpha_idx, ok_al := nr_i32(&r); if !ok_al {return}
 
@@ -499,12 +532,23 @@ parse_trishape :: proc(
 	has_pos := (vflags & VF_VERTEX) != 0
 	has_uv := (vflags & VF_UVS) != 0
 	has_nrm := (vflags & VF_NORMALS) != 0
+	has_skin := (vflags & VF_SKINNED) != 0 && skin_idx >= 0
 	full_prec := (vflags & VF_FULL_PRECISION) != 0 || is_dynamic
 
 	// Attribute byte offsets encoded in vdesc nibbles (4-byte units).
 	off_pos := int((vdesc >> 4) & 0xF) * 4
 	off_uv := int((vdesc >> 8) & 0xF) * 4
 	off_nrm := int((vdesc >> 16) & 0xF) * 4
+	off_skin := int((vdesc >> 28) & 0xF) * 4
+
+	skin_joints: [][4]u8
+	skin_weights: [][4]u8
+	if has_skin && off_skin > 0 && off_skin + 12 <= vsize {
+		skin_joints = make([][4]u8, num_verts, allocator)
+		skin_weights = make([][4]u8, num_verts, allocator)
+	} else {
+		has_skin = false
+	}
 
 	for i in 0 ..< num_verts {
 		vo := i * vsize
@@ -557,6 +601,31 @@ parse_trishape :: proc(
 			}
 		}
 		normals[i] = n
+
+		if has_skin {
+			so := vo + off_skin
+			w0 := max(half_to_f32(endian.unchecked_get_u16le(vbuf[so+0:so+2])), 0)
+			w1 := max(half_to_f32(endian.unchecked_get_u16le(vbuf[so+2:so+4])), 0)
+			w2 := max(half_to_f32(endian.unchecked_get_u16le(vbuf[so+4:so+6])), 0)
+			w3 := max(half_to_f32(endian.unchecked_get_u16le(vbuf[so+6:so+8])), 0)
+			j0, j1, j2, j3 := vbuf[so+8], vbuf[so+9], vbuf[so+10], vbuf[so+11]
+			wsum := w0 + w1 + w2 + w3
+			if wsum <= 1e-5 {
+				skin_joints[i] = {j0, 0, 0, 0}
+				skin_weights[i] = {255, 0, 0, 0}
+			} else {
+				inv_s := 255.0 / wsum
+				q0 := u8(clamp(int(w0 * inv_s + 0.5), 0, 255))
+				q1 := u8(clamp(int(w1 * inv_s + 0.5), 0, 255))
+				q2 := u8(clamp(int(w2 * inv_s + 0.5), 0, 255))
+				q3 := u8(clamp(int(w3 * inv_s + 0.5), 0, 255))
+				// Ensure quantized weights sum to exactly 255
+				rem := 255 - (int(q0) + int(q1) + int(q2) + int(q3))
+				q0 = u8(clamp(int(q0) + rem, 0, 255))
+				skin_joints[i] = {j0, j1, j2, j3}
+				skin_weights[i] = {q0, q1, q2, q3}
+			}
+		}
 	}
 
 	indices := make([]u32, num_tris * 3, allocator)
@@ -578,6 +647,8 @@ parse_trishape :: proc(
 		delete(normals, allocator)
 		delete(uvs, allocator)
 		delete(indices, allocator)
+		delete(skin_joints, allocator)
+		delete(skin_weights, allocator)
 		return
 	}
 	if valid_tris < num_tris {
@@ -587,15 +658,146 @@ parse_trishape :: proc(
 		indices = shrunk
 	}
 
+	skin_bones: []NIF_Skin_Bone
+	if has_skin {
+		skin_bones = parse_bsskin(data, h, skin_idx, allocator)
+		if len(skin_bones) == 0 {
+			delete(skin_joints, allocator)
+			delete(skin_weights, allocator)
+			skin_joints = nil
+			skin_weights = nil
+		}
+	}
+
 	shape := NIF_Shape{
-		name      = strings.clone(get_nif_string(h, name_idx), allocator),
-		positions = positions,
-		normals   = normals,
-		uvs       = uvs,
-		indices   = indices,
+		name         = strings.clone(get_nif_string(h, name_idx), allocator),
+		positions    = positions,
+		normals      = normals,
+		uvs          = uvs,
+		indices      = indices,
+		skin_joints  = skin_joints,
+		skin_weights = skin_weights,
+		skin_bones   = skin_bones,
 	}
 	parse_shader_info(data, h, shader_idx, alpha_idx, &shape, allocator)
 	append(out, shape)
+}
+
+@(private="file")
+parse_bsskin :: proc(data: []u8, h: ^NIF_Parsed_Header, skin_idx: i32, allocator := context.allocator) -> []NIF_Skin_Bone {
+	if skin_idx < 0 || int(skin_idx) >= len(h.block_offsets) {return nil}
+	if h.block_types[h.block_type_idx[skin_idx]] != "BSSkin::Instance" {return nil}
+	sr := nif_reader{data = data[h.block_offsets[skin_idx] : h.block_offsets[skin_idx] + h.block_sizes[skin_idx]]}
+	_, ok0 := nr_i32(&sr); if !ok0 {return nil} // skeleton_root
+	bdata_idx, ok1 := nr_i32(&sr); if !ok1 {return nil}
+	num_bones_u, ok2 := nr_u32(&sr); if !ok2 {return nil}
+	num_bones := int(num_bones_u)
+	if num_bones <= 0 || num_bones > 256 {return nil}
+
+	bone_node_idxs := make([]i32, num_bones, context.temp_allocator)
+	for i in 0 ..< num_bones {
+		bi, okb := nr_i32(&sr); if !okb {return nil}
+		bone_node_idxs[i] = bi
+	}
+
+	if bdata_idx < 0 || int(bdata_idx) >= len(h.block_offsets) {return nil}
+	if h.block_types[h.block_type_idx[bdata_idx]] != "BSSkin::BoneData" {return nil}
+	br := nif_reader{data = data[h.block_offsets[bdata_idx] : h.block_offsets[bdata_idx] + h.block_sizes[bdata_idx]]}
+	bd_count_u, ok3 := nr_u32(&br); if !ok3 {return nil}
+	count := min(num_bones, int(bd_count_u))
+	if count <= 0 {return nil}
+
+	bones := make([]NIF_Skin_Bone, count, allocator)
+	for i in 0 ..< count {
+		// Bounding sphere (4 floats)
+		for _ in 0 ..< 4 {_, _ = nr_f32(&br)}
+		m00, _ := nr_f32(&br); m01, _ := nr_f32(&br); m02, _ := nr_f32(&br)
+		m10, _ := nr_f32(&br); m11, _ := nr_f32(&br); m12, _ := nr_f32(&br)
+		m20, _ := nr_f32(&br); m21, _ := nr_f32(&br); m22, _ := nr_f32(&br)
+		tx, _ := nr_f32(&br); ty, _ := nr_f32(&br); tz, _ := nr_f32(&br)
+		sc, _ := nr_f32(&br)
+		if sc == 0 {sc = 1.0}
+
+		bname := ""
+		bni := bone_node_idxs[i]
+		if bni >= 0 && int(bni) < len(h.block_offsets) {
+			nr := nif_reader{data = data[h.block_offsets[bni] : h.block_offsets[bni] + h.block_sizes[bni]]}
+			if nidx, okn := nr_i32(&nr); okn {
+				bname = get_nif_string(h, nidx)
+			}
+		}
+		bones[i] = NIF_Skin_Bone{
+			name = strings.clone(bname, allocator),
+			inv_bind_rot = matrix[3, 3]f32{
+				m00, m01, m02,
+				m10, m11, m12,
+				m20, m21, m22,
+			},
+			inv_bind_trans = {tx, ty, tz},
+			inv_bind_scale = sc,
+		}
+	}
+	return bones
+}
+
+// Parses a Fallout 4 skeleton.nif hierarchy into a flat parent-indexed bone table.
+nif_parse_skeleton :: proc(data: []u8, allocator := context.allocator) -> (sk: NIF_Skeleton, ok: bool) {
+	h := parse_header(data, context.temp_allocator) or_return
+	bones := make([dynamic]NIF_Skeleton_Bone, 0, 128, allocator)
+	by_name := make(map[string]i32, 128, allocator)
+	visited := make([]bool, len(h.block_offsets), context.temp_allocator)
+
+	walk_skel :: proc(
+		data: []u8,
+		h: ^NIF_Parsed_Header,
+		block_idx: int,
+		parent_bone: i32,
+		parent_world: NIF_Transform,
+		visited: []bool,
+		bones: ^[dynamic]NIF_Skeleton_Bone,
+		by_name: ^map[string]i32,
+		allocator := context.allocator,
+	) {
+		if block_idx < 0 || block_idx >= len(h.block_offsets) || visited[block_idx] {return}
+		visited[block_idx] = true
+		if !is_node_type(h.block_types[h.block_type_idx[block_idx]]) {return}
+
+		r := nif_reader{data = data[h.block_offsets[block_idx] : h.block_offsets[block_idx] + h.block_sizes[block_idx]]}
+		name_idx, _, local_xform, ok_av := nr_av_object(&r)
+		if !ok_av {return}
+		if local_xform.scale == 0 {local_xform.scale = 1.0}
+		world_xform := parent_bone < 0 ? local_xform : nif_transform_mul(parent_world, local_xform)
+
+		my_idx := i32(len(bones))
+		bname := strings.clone(get_nif_string(h, name_idx), allocator)
+		append(bones, NIF_Skeleton_Bone{
+			name        = bname,
+			parent      = parent_bone,
+			local_xform = local_xform,
+			bind_world  = world_xform,
+		})
+		if bname != "" && !(bname in by_name^) {
+			by_name^[bname] = my_idx
+		}
+
+		num_children, ok_nc := nr_u32(&r)
+		if !ok_nc || num_children > 4096 {return}
+		for _ in 0 ..< num_children {
+			cidx, okc := nr_i32(&r)
+			if !okc {break}
+			if cidx >= 0 {
+				walk_skel(data, h, int(cidx), my_idx, world_xform, visited, bones, by_name, allocator)
+			}
+		}
+	}
+
+	walk_skel(data, &h, 0, -1, nif_transform_identity(), visited, &bones, &by_name, allocator)
+	if len(bones) == 0 {
+		delete(bones)
+		delete(by_name)
+		return {}, false
+	}
+	return NIF_Skeleton{bones = bones[:], by_name = by_name}, true
 }
 
 @(private="file")

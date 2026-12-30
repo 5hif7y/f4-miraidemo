@@ -48,6 +48,24 @@ F4_Cache :: struct {
 	pending_lands:       [dynamic]u32, // indices into esm.lands waiting to build
 	spawned_ents:        [dynamic]core.Entity,
 	player_visual_ents:  [dynamic]core.Entity,
+	player_skins:        [dynamic]F4_Player_Skin_Entry,
+	skeleton:            port.NIF_Skeleton,
+	skeleton_loaded:     bool,
+	hkx_skel:            port.HKX_Skeleton,
+	nif_to_hkx:          []i32,
+	anim_idle:           port.HKX_Animation,
+	anim_walk:           port.HKX_Animation,
+	anim_run:            port.HKX_Animation,
+	anim_wpn_idle:       port.HKX_Animation,
+	anim_wpn_walk:       port.HKX_Animation,
+	anim_wpn_run:        port.HKX_Animation,
+	equipped_weapon_id:  u32,
+	weapon_drawn:        bool,
+	anim_time:           f32,
+	walk_phase:          f32,
+	player_speed:        f32,
+	fire_anim:           f32,
+	save_paths:          [5]string,
 	tex_ids:        map[string]base.Asset_Id,
 	mat_ids:        map[string]base.Asset_Id,
 	mesh_ids:       map[string]base.Asset_Id,
@@ -71,6 +89,17 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.pending_lands)
 	delete(cache.spawned_ents)
 	delete(cache.player_visual_ents)
+	f4_player_skins_free(cache)
+	port.nif_skeleton_destroy(&cache.skeleton)
+	port.hkx_skeleton_destroy(&cache.hkx_skel)
+	delete(cache.nif_to_hkx)
+	port.hkx_animation_destroy(&cache.anim_idle)
+	port.hkx_animation_destroy(&cache.anim_walk)
+	port.hkx_animation_destroy(&cache.anim_run)
+	port.hkx_animation_destroy(&cache.anim_wpn_idle)
+	port.hkx_animation_destroy(&cache.anim_wpn_walk)
+	port.hkx_animation_destroy(&cache.anim_wpn_run)
+	for sp in cache.save_paths {delete(sp)}
 	for k, _ in cache.tex_ids {delete(k)}
 	delete(cache.tex_ids)
 	for k, _ in cache.mat_ids {delete(k)}

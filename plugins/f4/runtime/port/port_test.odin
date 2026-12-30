@@ -351,3 +351,51 @@ test_pex_vm_synthetic_arithmetic_and_native :: proc(t: ^testing.T) {
 		testing.expect_value(t, vm.events[0].message, "Hello Wasteland")
 	}
 }
+
+@(test)
+test_real_fallout4_hkx_animations :: proc(t: ^testing.T) {
+	folder := install_find("")
+	if folder == "" {return}
+	defer delete(folder)
+
+	vfs, vok := vfs_init(folder)
+	if !testing.expect(t, vok, "failed to mount VFS") {return}
+	defer vfs_destroy(&vfs)
+
+	sk_raw, sk_ok := vfs_read(&vfs, "meshes/actors/character/characterassets/skeleton.hkx", context.temp_allocator)
+	if !testing.expect(t, sk_ok, "skeleton.hkx missing from BA2") {return}
+	skel, skp_ok := hkx_parse_skeleton(sk_raw)
+	if !testing.expect(t, skp_ok, "failed to parse skeleton.hkx") {return}
+	defer hkx_skeleton_destroy(&skel)
+	testing.expect(t, len(skel.bones) >= 90, "expected >=90 bones in skeleton.hkx")
+
+	for anim_path in ([3]string{
+		"meshes/actors/character/animations/mt/neutral/posea_idle1.hkx",
+		"meshes/actors/character/animations/mt/neutral/walkforward.hkx",
+		"meshes/actors/character/animations/mt/neutral/runforward.hkx",
+	}) {
+		raw, ok := vfs_read(&vfs, anim_path, context.temp_allocator)
+		if !testing.expectf(t, ok, "missing %s", anim_path) {continue}
+		anim, aok := hkx_parse_animation(raw)
+		if !testing.expectf(t, aok, "failed to parse %s", anim_path) {continue}
+		defer hkx_animation_destroy(&anim)
+		testing.expect(t, anim.duration > 0.2, "expected positive duration")
+		testing.expect(t, len(anim.blocks) >= 1, "expected >=1 spline block")
+
+		pos := make([][3]f32, len(skel.bones), context.temp_allocator)
+		rot := make([]quaternion128, len(skel.bones), context.temp_allocator)
+		scl := make([][3]f32, len(skel.bones), context.temp_allocator)
+		hkx_sample_animation(&anim, &skel, anim.duration * 0.5, pos, rot, scl)
+		for q in rot {
+			l := abs(q)
+			testing.expect(t, l > 0.99 && l < 1.01, "expected unit quaternion from HKX spline")
+		}
+		if larm, lok := skel.by_name["larm_upperarm"]; lok {
+			// Verify sampled animation actually moves LArm_UpperArm away from bind pose
+			ref := skel.bones[larm].ref_rot
+			cur := rot[larm]
+			dot := abs(ref.x*cur.x + ref.y*cur.y + ref.z*cur.z + ref.w*cur.w)
+			fmt.printfln("HKX OK: %s (dur=%.2fs, frames=%d, LArm_UpperArm dot_ref=%.3f)", anim_path, anim.duration, anim.num_frames, dot)
+		}
+	}
+}

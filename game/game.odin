@@ -15,19 +15,21 @@ Action :: enum u8 {
 	Interact,
 	PipBoy,
 	Vats,
+	CameraToggle,
 	QuickSave,
 	QuickLoad,
 }
 
 action_defaults :: proc "contextless" () -> [Action]inp.Action_Bindings {
 	return {
-		.Fire      = inp.button(.Mouse_Left, .Right_Trigger),
-		.Reload    = inp.action_default(.Button, inp.binding_key(.R)),
-		.Interact  = inp.action_default(.Button, inp.binding_key(.E)),
-		.PipBoy    = inp.action_default(.Button, inp.binding_key(.Tab)),
-		.Vats      = inp.action_default(.Button, inp.binding_key(.Q)),
-		.QuickSave = inp.action_default(.Button, inp.binding_key(.F5)),
-		.QuickLoad = inp.action_default(.Button, inp.binding_key(.F9)),
+		.Fire         = inp.button(.Mouse_Left, .Right_Trigger),
+		.Reload       = inp.action_default(.Button, inp.binding_key(.R)),
+		.Interact     = inp.action_default(.Button, inp.binding_key(.E)),
+		.PipBoy       = inp.action_default(.Button, inp.binding_key(.Tab)),
+		.Vats         = inp.action_default(.Button, inp.binding_key(.Q)),
+		.CameraToggle = inp.action_default(.Button, inp.binding_key(.V)),
+		.QuickSave    = inp.action_default(.Button, inp.binding_key(.F5)),
+		.QuickLoad    = inp.action_default(.Button, inp.binding_key(.F9)),
 	}
 }
 
@@ -45,8 +47,9 @@ game_input_and_saves :: proc(
 		if inp.pressed(actions, .Fire)     {queue.fire = true}
 		if inp.pressed(actions, .Reload)   {queue.reload = true}
 		if inp.pressed(actions, .Interact) {queue.interact = true}
-		if inp.pressed(actions, .PipBoy)   {queue.pipboy = true}
-		if inp.pressed(actions, .Vats)     {queue.vats = true}
+		if inp.pressed(actions, .PipBoy)       {queue.pipboy = true}
+		if inp.pressed(actions, .Vats)         {queue.vats = true}
+		if inp.pressed(actions, .CameraToggle) {queue.camera_toggle = true}
 	}
 
 	if network.ptr != nil && network.role != .Standalone {return}

@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "id": "f4000000000000000000000000000002",
+  "tokens": {
+    "pip_green": "#18ff76f2",
+    "pip_bright": "#7dffb3ff",
+    "pip_dim": "#18ff76a8",
+    "pip_stroke": "#18ff76d8",
+    "pip_bg": "#041208e6",
+    "pip_panel": "#071f0ee8",
+    "pip_ink": "#031006ff",
+    "scrim": "#020804b8"
+  },
+  "styles": {
+    "menu_scrim": {
+      "width": "100%",
+      "height": "100%",
+      "fill": "scrim",
+      "backdrop_blur": 10,
+      "align_x": "center",
+      "align_y": "center"
+    },
+    "menu_card": {
+      "width": 560,
+      "fill": "pip_panel",
+      "stroke": "pip_stroke",
+      "border": 2,
+      "padding": [28, 24],
+      "direction": "column",
+      "gap": 14,
+      "program": "Ui_Phosphor",
+      "program_values": [0.22, 180, 0.14, 0.25]
+    },
+    "menu_title": {
+      "size": 28,
+      "font": "semibold",
+      "color": "pip_green"
+    },
+    "menu_sub": {
+      "size": 13,
+      "color": "pip_dim"
+    },
+    "menu_rule": {
+      "width": "grow",
+      "height": 2,
+      "fill": "pip_stroke"
+    },
+    "menu_btn": {
+      "width": "grow",
+      "height": 42,
+      "padding": [14, 8],
+      "fill": "#092612b0",
+      "stroke": "#18ff7660",
+      "border": 1,
+      "size": 17,
+      "font": "semibold",
+      "color": "pip_green",
+      "text_x": "start",
+      "text_y": "center",
+      "hover": {
+        "fill": "pip_green",
+        "color": "pip_ink",
+        "stroke": "pip_bright",
+        "border": 2
+      },
+      "focus": {
+        "extends": "hover",
+        "move_x": 6
+      },
+      "pressed": {
+        "scale": 0.98
+      }
+    },
+    "menu_btn_small": {
+      "extends": "menu_btn",
+      "height": 36,
+      "size": 14
+    },
+    "menu_row": {
+      "width": "grow",
+      "direction": "row",
+      "align_y": "center",
+      "gap": 10
+    },
+    "menu_label": {
+      "size": 15,
+      "font": "semibold",
+      "color": "pip_green"
+    },
+    "menu_value": {
+      "size": 14,
+      "color": "pip_bright"
+    },
+    "menu_hint": {
+      "size": 12,
+      "color": "pip_dim"
+    }
+  },
+  "nodes": [
+    {
+      "name": "menu_root",
+      "kind": "Box",
+      "style": "menu_scrim",
+      "bind_visible": "F4_Menu.open",
+      "children": [
+        {
+          "name": "menu_panel",
+          "kind": "Box",
+          "style": "menu_card",
+          "children": [
+            {"name": "title_hdr", "kind": "Text", "style": "menu_title", "text": "FALLOUT 4"},
+            {"name": "title_sub", "kind": "Text", "style": "menu_sub", "text": "{F4_Menu.title_sub}"},
+            {"name": "rule_top", "kind": "Box", "style": "menu_rule"},
+            {
+              "name": "menu_pages",
+              "kind": "Switcher",
+              "width": "grow",
+              "bind_value": "F4_Menu.page",
+              "children": [
+                {
+                  "name": "Home",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 8,
+                  "flags": ["Wrap_Y"],
+                  "children": [
+                    {"name": "btn_resume", "kind": "Button", "style": "menu_btn", "text": "RESUME", "flags": ["Focus_First"], "set": {"F4_Menu.action": "Resume"}},
+                    {"name": "btn_load", "kind": "Button", "style": "menu_btn", "text": "LOAD SAVE (.FOS)", "set": {"F4_Menu.page": 1}},
+                    {"name": "btn_settings", "kind": "Button", "style": "menu_btn", "text": "SETTINGS", "set": {"F4_Menu.page": 2}},
+                    {"name": "btn_controls", "kind": "Button", "style": "menu_btn", "text": "CONTROLS", "set": {"F4_Menu.page": 3}},
+                    {"name": "btn_quit", "kind": "Button", "style": "menu_btn", "text": "QUIT TO DESKTOP", "set": {"F4_Menu.action": "Quit"}}
+                  ]
+                },
+                {
+                  "name": "Load",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 8,
+                  "flags": ["Wrap_Y"],
+                  "children": [
+                    {"name": "load_hdr", "kind": "Text", "style": "menu_label", "text": "SELECT SAVE FILE"},
+                    {"name": "load_empty", "kind": "Text", "style": "menu_hint", "text": "No .fos saves found in Fallout4/Saves", "bind_visible": "F4_Menu.save_count == 0"},
+                    {"name": "btn_save0", "kind": "Button", "style": "menu_btn_small", "text": "{F4_Menu.save0}", "bind_visible": "F4_Menu.save_count >= 1", "flags": ["Focus_First"], "set": {"F4_Menu.action": "Load0"}},
+                    {"name": "btn_save1", "kind": "Button", "style": "menu_btn_small", "text": "{F4_Menu.save1}", "bind_visible": "F4_Menu.save_count >= 2", "set": {"F4_Menu.action": "Load1"}},
+                    {"name": "btn_save2", "kind": "Button", "style": "menu_btn_small", "text": "{F4_Menu.save2}", "bind_visible": "F4_Menu.save_count >= 3", "set": {"F4_Menu.action": "Load2"}},
+                    {"name": "btn_save3", "kind": "Button", "style": "menu_btn_small", "text": "{F4_Menu.save3}", "bind_visible": "F4_Menu.save_count >= 4", "set": {"F4_Menu.action": "Load3"}},
+                    {"name": "btn_save4", "kind": "Button", "style": "menu_btn_small", "text": "{F4_Menu.save4}", "bind_visible": "F4_Menu.save_count >= 5", "set": {"F4_Menu.action": "Load4"}},
+                    {"name": "btn_load_back", "kind": "Button", "style": "menu_btn_small", "text": "< BACK", "set": {"F4_Menu.page": 0}}
+                  ]
+                },
+                {
+                  "name": "Settings",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 8,
+                  "flags": ["Wrap_Y"],
+                  "children": [
+                    {"name": "set_hdr", "kind": "Text", "style": "menu_label", "text": "DISPLAY & CAMERA"},
+                    {"name": "set_fps", "kind": "Text", "style": "menu_value", "text": "PERF: {F4_Menu.fps_label}"},
+                    {"name": "set_preset_lbl", "kind": "Text", "style": "menu_hint", "text": "GRAPHICS PRESET: {F4_Menu.preset_label}"},
+                    {
+                      "name": "preset_row",
+                      "kind": "Box",
+                      "style": "menu_row",
+                      "children": [
+                        {"name": "btn_low", "kind": "Button", "style": "menu_btn_small", "text": "LOW", "flags": ["Focus_First"], "set": {"F4_Menu.action": "PresetLow"}},
+                        {"name": "btn_med", "kind": "Button", "style": "menu_btn_small", "text": "MED", "set": {"F4_Menu.action": "PresetMed"}},
+                        {"name": "btn_high", "kind": "Button", "style": "menu_btn_small", "text": "HIGH", "set": {"F4_Menu.action": "PresetHigh"}},
+                        {"name": "btn_ultra", "kind": "Button", "style": "menu_btn_small", "text": "ULTRA", "set": {"F4_Menu.action": "PresetUltra"}}
+                      ]
+                    },
+                    {"name": "btn_vsync", "kind": "Button", "style": "menu_btn_small", "text": "VSYNC: {F4_Menu.vsync_label}", "set": {"F4_Menu.action": "ToggleVsync"}},
+                    {"name": "btn_cam", "kind": "Button", "style": "menu_btn_small", "text": "CAMERA: {F4_Menu.camera_label}", "set": {"F4_Menu.action": "ToggleCamera"}},
+                    {"name": "btn_set_back", "kind": "Button", "style": "menu_btn_small", "text": "< BACK", "set": {"F4_Menu.page": 0}}
+                  ]
+                },
+                {
+                  "name": "Controls",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 6,
+                  "children": [
+                    {"name": "ctl_hdr", "kind": "Text", "style": "menu_label", "text": "CONTROLS"},
+                    {"name": "ctl_1", "kind": "Text", "style": "menu_value", "text": "WASD / Mouse  —  Move & Look"},
+                    {"name": "ctl_2", "kind": "Text", "style": "menu_value", "text": "TAB  —  Open / Close Pip-Boy 3000"},
+                    {"name": "ctl_3", "kind": "Text", "style": "menu_value", "text": "V  —  Toggle 1st / 3rd Person Camera"},
+                    {"name": "ctl_4", "kind": "Text", "style": "menu_value", "text": "E  —  Interact / Activate    |    Q  —  V.A.T.S."},
+                    {"name": "ctl_5", "kind": "Text", "style": "menu_value", "text": "LMB  —  Fire    |    R  —  Reload"},
+                    {"name": "ctl_6", "kind": "Text", "style": "menu_value", "text": "F5 / F9  —  QuickSave / QuickLoad    |    ESC  —  Menu"},
+                    {"name": "btn_ctl_back", "kind": "Button", "style": "menu_btn_small", "text": "< BACK", "flags": ["Focus_First"], "set": {"F4_Menu.page": 0}}
+                  ]
+                }
+              ]
+            },
+            {"name": "rule_bot", "kind": "Box", "style": "menu_rule"},
+            {"name": "footer_hint", "kind": "Text", "style": "menu_hint", "text": "[ESC] RESUME    [UP/DOWN] NAVIGATE    [ENTER] SELECT"}
+          ]
+        }
+      ]
+    }
+  ]
+}

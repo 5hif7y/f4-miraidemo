@@ -1,0 +1,476 @@
+package f4
+
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:sort"
+import "core:strings"
+import mixer "mirai:audio"
+import "mirai:core"
+import gui "mirai:engine/gui"
+import render "mirai:engine/render"
+import "mirai:host"
+import "mirai:platform"
+import "mirai:rhi"
+import "mirai:std/base"
+import port "project:plugins/f4/runtime/port"
+
+F4_MENU_UI_HEX   :: "f4000000000000000000000000000002"
+F4_PIPBOY_UI_HEX :: "f4000000000000000000000000000003"
+
+F4_Menu_Page :: enum u8 {
+	Home,
+	Load,
+	Settings,
+	Controls,
+}
+
+F4_Menu_Action :: enum u8 {
+	None,
+	Resume,
+	Load0,
+	Load1,
+	Load2,
+	Load3,
+	Load4,
+	PresetLow,
+	PresetMed,
+	PresetHigh,
+	PresetUltra,
+	ToggleVsync,
+	ToggleCamera,
+	Quit,
+}
+
+F4_PipBoy_Tab :: enum u8 {
+	STAT,
+	INV,
+	DATA,
+	MAP,
+	RADIO,
+}
+
+F4_PipBoy_Action :: enum u8 {
+	None,
+	Close,
+	UseStimpak,
+	UseItem0,
+	UseItem1,
+	UseItem2,
+	UseItem3,
+	UseItem4,
+	UseItem5,
+	TravelCorvega,
+	TravelSanctuary,
+	TravelVault111,
+	RadioDCR,
+	RadioClassical,
+	RadioOff,
+}
+
+@(storage,life="transient",shared)
+F4_Menu :: struct {
+	open:         bool,
+	page:         i32, // 0=Home, 1=Load, 2=Settings, 3=Controls
+	action:       F4_Menu_Action,
+	save_count:   i32,
+	title_sub:    [64]u8 `mirai:"text"`,
+	preset_label: [32]u8 `mirai:"text"`,
+	vsync_label:  [16]u8 `mirai:"text"`,
+	camera_label: [16]u8 `mirai:"text"`,
+	fps_label:    [32]u8 `mirai:"text"`,
+	save0:        [80]u8 `mirai:"text"`,
+	save1:        [80]u8 `mirai:"text"`,
+	save2:        [80]u8 `mirai:"text"`,
+	save3:        [80]u8 `mirai:"text"`,
+	save4:        [80]u8 `mirai:"text"`,
+}
+
+@(storage,life="transient",shared)
+F4_PipBoy :: struct {
+	open:         bool,
+	tab:          i32, // 0=STAT, 1=INV, 2=DATA, 3=MAP, 4=RADIO
+	action:       F4_PipBoy_Action,
+	inv_count:    i32,
+	player_name:  [48]u8  `mirai:"text"`,
+	level_text:   [48]u8  `mirai:"text"`,
+	loc_text:     [48]u8  `mirai:"text"`,
+	time_text:    [32]u8  `mirai:"text"`,
+	special_text: [80]u8  `mirai:"text"`,
+	gear_summary: [96]u8  `mirai:"text"`,
+	hp_text:      [24]u8  `mirai:"text"`,
+	ap_text:      [24]u8  `mirai:"text"`,
+	status_msg:   [64]u8  `mirai:"text"`,
+	stats_text:   [96]u8  `mirai:"text"`,
+	world_stats:  [96]u8  `mirai:"text"`,
+	coords_text:  [64]u8  `mirai:"text"`,
+	cell_text:    [64]u8  `mirai:"text"`,
+	radio_status: [48]u8  `mirai:"text"`,
+	inv0:         [64]u8  `mirai:"text"`,
+	inv1:         [64]u8  `mirai:"text"`,
+	inv2:         [64]u8  `mirai:"text"`,
+	inv3:         [64]u8  `mirai:"text"`,
+	inv4:         [64]u8  `mirai:"text"`,
+	inv5:         [64]u8  `mirai:"text"`,
+}
+
+@(private="file")
+g_saves_scanned: bool
+@(private="file")
+g_ui_env_applied: bool
+@(private="file")
+g_vsync_on: bool
+@(private="file")
+g_radio_channel: int // 0=off, 1=DCR, 2=Classical
+
+@(private="file")
+scan_fos_saves :: proc(cache: ^F4_Cache, menu: ^F4_Menu) {
+	if g_saves_scanned || cache == nil || menu == nil {return}
+	g_saves_scanned = true
+
+	dirs := make([dynamic]string, 0, 4, context.temp_allocator)
+	if env_dir := os.get_env("F4_SAVES_DIR", context.temp_allocator); env_dir != "" {
+		append(&dirs, env_dir)
+	}
+	if env_save := os.get_env("F4_SAVE", context.temp_allocator); env_save != "" {
+		append(&dirs, filepath.dir(env_save))
+	}
+	if home := os.get_env("HOME", context.temp_allocator); home != "" {
+		append(&dirs, fmt.tprintf("%s/.local/share/Steam/steamapps/compatdata/377160/pfx/drive_c/users/steamuser/Documents/My Games/Fallout4/Saves", home))
+	}
+
+	found := make([dynamic]string, 0, 16, context.temp_allocator)
+	seen := make(map[string]bool, 16, context.temp_allocator)
+	for d in dirs {
+		if d == "" || !os.exists(d) {continue}
+		dh, err := os.open(d)
+		if err != nil {continue}
+		entries, rerr := os.read_dir(dh, 128, context.temp_allocator)
+		os.close(dh)
+		if rerr != nil {continue}
+		for e in entries {
+			if e.type == .Directory {continue}
+			if !strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".fos") {continue}
+			full := fmt.tprintf("%s/%s", d, e.name)
+			if seen[full] {continue}
+			seen[full] = true
+			append(&found, full)
+		}
+		if len(found) > 0 {break}
+	}
+
+	sort.quick_sort_proc(found[:], proc(a, b: string) -> int {
+		return strings.compare(b, a) // newest / highest save number first
+	})
+
+	slots := [5]^[80]u8{&menu.save0, &menu.save1, &menu.save2, &menu.save3, &menu.save4}
+	count: i32 = 0
+	for path in found {
+		if int(count) >= len(slots) {break}
+		lbl := filepath.base(path)
+		if fos, ok := port.fos_load_file(path); ok {
+			lbl = fmt.tprintf("LV %d  %s  —  %s", fos.player_level, fos.player_name, fos.player_location)
+			port.fos_destroy(&fos)
+		}
+		base.text_set(slots[count][:], lbl)
+		if cache.save_paths[count] != "" {delete(cache.save_paths[count])}
+		cache.save_paths[count] = strings.clone(path)
+		count += 1
+	}
+	menu.save_count = count
+}
+
+@(private="file")
+preset_name :: proc(q: render.Graphics_Quality) -> string {
+	switch q {
+	case .Low:    return "LOW"
+	case .Medium: return "MEDIUM"
+	case .High:   return "HIGH"
+	case .Ultra:  return "ULTRA"
+	case .Custom: return "CUSTOM"
+	}
+	return "CUSTOM"
+}
+
+@(private="file")
+reload_world_at_target :: proc(cache: ^F4_Cache, commands: core.Commands, players: ^core.Table(F4_Player)) {
+	// Despawn current streamed entities and reset streaming queues so world_tick reloads the new area.
+	for e in cache.spawned_ents {
+		core.commands_destroy(commands, e)
+	}
+	clear(&cache.spawned_ents)
+	clear(&cache.player_visual_ents)
+	f4_player_skins_free(cache)
+	clear(&cache.active_cells)
+	clear(&cache.pending_refs)
+	clear(&cache.pending_actors)
+	clear(&cache.pending_lands)
+	cache.world_ready = false
+	cache.player_visual_built = false
+	cache.refs_spawned = 0
+	cache.lands_built = 0
+	cache.lights_spawned = 0
+	cache.npcs_spawned = 0
+	cache.colliders_built = 0
+	if players != nil {
+		pit := core.rows(players)
+		for pe, _ in core.each(&pit) {
+			core.commands_destroy(commands, pe)
+		}
+	}
+	cache.player_spawned = false
+}
+
+@(private="file")
+load_fos_slot :: proc(cache: ^F4_Cache, commands: core.Commands, players: ^core.Table(F4_Player), idx: int, hud: ^F4_HUD) {
+	if idx < 0 || idx >= len(cache.save_paths) || cache.save_paths[idx] == "" {return}
+	if fos, ok := port.fos_load_file(cache.save_paths[idx]); ok {
+		port.fos_destroy(&cache.fos)
+		cache.fos = fos
+		cache.has_fos = true
+		reload_world_at_target(cache, commands, players)
+		if hud != nil {
+			base.text_set(hud.notification[:], fmt.tprintf("Loaded %s (%s)", fos.player_name, fos.player_location))
+		}
+	}
+}
+
+@(private="file")
+fast_travel_to :: proc(cache: ^F4_Cache, commands: core.Commands, players: ^core.Table(F4_Player), loc_name: string, pos: [3]f32, gx, gy: i32, hud: ^F4_HUD) {
+	cache.has_fos = true
+	cache.fos.has_player_loc = true
+	cache.fos.worldspace_id = 0x0000003c // Commonwealth
+	cache.fos.player_pos = pos
+	cache.fos.cell_grid_x = gx
+	cache.fos.cell_grid_y = gy
+	delete(cache.fos.player_location)
+	cache.fos.player_location = strings.clone(loc_name)
+	reload_world_at_target(cache, commands, players)
+	if hud != nil {
+		base.text_set(hud.notification[:], fmt.tprintf("Fast Traveled to %s", loc_name))
+	}
+}
+
+// Frame-rate UI controller for Pause/Main Menu & Pip-Boy 3000 (runs even while paused by Modal screen).
+@(step="frame")
+f4_ui_controller :: proc(
+	app: ^host.App,
+	cache: ^F4_Cache,
+	commands: core.Commands,
+	events: core.Ref(gui.UI_Events),
+	settings: ^render.Graphics_Settings,
+	menu: ^F4_Menu,
+	pipboy: ^F4_PipBoy,
+	hud: ^F4_HUD,
+	actions: ^F4_Action_Queue,
+	players: ^core.Table(F4_Player),
+	inventories: ^core.Table(F4_Inventory, .Read),
+	m: ^mixer.Mixer,
+) {
+	if cache == nil || menu == nil || pipboy == nil {return}
+
+	scan_fos_saves(cache, menu)
+
+	// Optional env var overrides for automated UI captures (F4_OPEN_MENU=1, F4_OPEN_PIPBOY=1, F4_PIPBOY_TAB=INV)
+	if !g_ui_env_applied && cache.world_ready && cache.refs_spawned >= 120 {
+		g_ui_env_applied = true
+		if os.get_env("F4_OPEN_MENU", context.temp_allocator) == "1" {
+			menu.open = true
+			menu.page = 0
+		} else if os.get_env("F4_OPEN_PIPBOY", context.temp_allocator) == "1" {
+			pipboy.open = true
+			switch strings.to_upper(os.get_env("F4_PIPBOY_TAB", context.temp_allocator), context.temp_allocator) {
+			case "INV":   pipboy.tab = 1
+			case "DATA":  pipboy.tab = 2
+			case "MAP":   pipboy.tab = 3
+			case "RADIO": pipboy.tab = 4
+			case:         pipboy.tab = 0
+			}
+		}
+	}
+
+	// Escape / Menu toggle
+	if gui.menu_pressed(events) {
+		if pipboy.open {
+			pipboy.open = false
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		} else if menu.open {
+			if menu.page != 0 {
+				menu.page = 0
+			} else {
+				menu.open = false
+			}
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		} else {
+			menu.open = true
+			menu.page = 0
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		}
+	}
+
+	// Tab toggles Pip-Boy (consume immediately in frame step so it works while paused!)
+	if actions != nil && actions.pipboy {
+		actions.pipboy = false
+		if !menu.open {
+			pipboy.open = !pipboy.open
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		}
+	}
+
+	// V toggles 1st / 3rd person camera live
+	if actions != nil && actions.camera_toggle {
+		actions.camera_toggle = false
+		cache.third_person = !cache.third_person
+		if hud != nil {
+			base.text_set(hud.notification[:], cache.third_person ? "Camera: 3rd Person" : "Camera: 1st Person")
+		}
+	}
+
+	// Handle Menu actions
+	if menu.action != .None {
+		act := menu.action
+		menu.action = .None
+		if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		switch act {
+		case .None:
+		case .Resume:
+			menu.open = false
+		case .Load0:
+			load_fos_slot(cache, commands, players, 0, hud)
+			menu.open = false
+		case .Load1:
+			load_fos_slot(cache, commands, players, 1, hud)
+			menu.open = false
+		case .Load2:
+			load_fos_slot(cache, commands, players, 2, hud)
+			menu.open = false
+		case .Load3:
+			load_fos_slot(cache, commands, players, 3, hud)
+			menu.open = false
+		case .Load4:
+			load_fos_slot(cache, commands, players, 4, hud)
+			menu.open = false
+		case .PresetLow:
+			if settings != nil {render.graphics_preset_apply(settings, .Low)}
+		case .PresetMed:
+			if settings != nil {render.graphics_preset_apply(settings, .Medium)}
+		case .PresetHigh:
+			if settings != nil {render.graphics_preset_apply(settings, .High)}
+		case .PresetUltra:
+			if settings != nil {render.graphics_preset_apply(settings, .Ultra)}
+		case .ToggleVsync:
+			g_vsync_on = !g_vsync_on
+			if app != nil && app.device != nil && app.platform != nil {
+				app.paced = g_vsync_on
+				rhi.swapchain_set_vsync(app.device, g_vsync_on)
+				platform.set_pacing(app.platform, {limit = 0, vsync = g_vsync_on})
+			}
+		case .ToggleCamera:
+			cache.third_person = !cache.third_person
+		case .Quit:
+			if app != nil {host.app_exit(app, 0)}
+		}
+	}
+
+	// Handle Pip-Boy actions
+	if pipboy.action != .None {
+		pact := pipboy.action
+		pipboy.action = .None
+		if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		switch pact {
+		case .None:
+		case .Close:
+			pipboy.open = false
+		case .UseStimpak, .UseItem0, .UseItem1, .UseItem2, .UseItem3, .UseItem4, .UseItem5:
+			if players != nil {
+				pit := core.rows(players)
+				for pe, _ in core.each(&pit) {
+					if p := core.edit(players, pe); p != nil {
+						p.health = min(p.health + 35.0, p.max_health)
+						base.text_set(pipboy.status_msg[:], "APPLIED STIMPAK (+35 HP)")
+					}
+					break
+				}
+			}
+		case .TravelCorvega:
+			fast_travel_to(cache, commands, players, "Corvega Assembly Plant", {-33534.6, 33284.5, 4769.1}, -9, 8, hud)
+			pipboy.open = false
+		case .TravelSanctuary:
+			fast_travel_to(cache, commands, players, "Sanctuary Hills", {-73000.0, 90000.0, 7400.0}, -18, 22, hud)
+			pipboy.open = false
+		case .TravelVault111:
+			fast_travel_to(cache, commands, players, "Vault 111 Exterior", {-84000.0, 95500.0, 9800.0}, -21, 23, hud)
+			pipboy.open = false
+		case .RadioDCR:
+			g_radio_channel = 1
+			base.text_set(pipboy.status_msg[:], "TUNED: DIAMOND CITY RADIO")
+		case .RadioClassical:
+			g_radio_channel = 2
+			base.text_set(pipboy.status_msg[:], "TUNED: CLASSICAL RADIO")
+		case .RadioOff:
+			g_radio_channel = 0
+			base.text_set(pipboy.status_msg[:], "RADIO OFF")
+		}
+	}
+
+	// Sync Menu & Pip-Boy live readouts
+	loc_name := cache.has_fos && cache.fos.player_location != "" ? cache.fos.player_location : "Sanctuary Hills"
+	base.text_set(menu.title_sub[:], fmt.tprintf("COMMONWEALTH  —  %s", strings.to_upper(loc_name, context.temp_allocator)))
+	if settings != nil {
+		base.text_set(menu.preset_label[:], preset_name(render.graphics_quality_of(settings^)))
+	}
+	base.text_set(menu.vsync_label[:], g_vsync_on ? "ON" : "OFF")
+	base.text_set(menu.camera_label[:], cache.third_person ? "3RD PERSON" : "1ST PERSON")
+	if app != nil {
+		base.text_set(menu.fps_label[:], fmt.tprintf("%.1f FPS", app.stats.fps))
+	}
+
+	if hud != nil {
+		hud.hide_hud = menu.open || pipboy.open
+		hud.pipboy_open = pipboy.open
+	}
+
+	// Populate Pip-Boy readouts
+	pname := cache.has_fos && cache.fos.player_name != "" ? cache.fos.player_name : "Sole Survivor"
+	plvl := cache.has_fos && cache.fos.player_level > 0 ? cache.fos.player_level : 1
+	ghour := cache.has_fos ? cache.fos.game_hour : f32(12.0)
+	hh := int(ghour) % 24
+	mm_min := int((ghour - f32(int(ghour))) * 60.0)
+	base.text_set(pipboy.player_name[:], fmt.tprintf("PIP-BOY 3000 MK IV  —  %s", strings.to_upper(pname, context.temp_allocator)))
+	base.text_set(pipboy.level_text[:], fmt.tprintf("LEVEL %d    |    COMMONWEALTH", plvl))
+	base.text_set(pipboy.loc_text[:], strings.to_upper(loc_name, context.temp_allocator))
+	base.text_set(pipboy.time_text[:], fmt.tprintf("%02d:%02d  (2287)", hh, mm_min))
+	base.text_set(pipboy.special_text[:], "S 5   P 5   E 4   C 6   I 6   A 5   L 4")
+	base.text_set(pipboy.gear_summary[:], fmt.tprintf("%d EQUIPPED MESHES (VAULT 111 SUIT + LEATHER ARMOR)", len(cache.player_visual_ents)))
+	base.text_set(pipboy.coords_text[:], fmt.tprintf("FO4 POS: (%.0f, %.0f, %.0f)", cache.origin_fo4.x, cache.origin_fo4.y, cache.origin_fo4.z))
+	base.text_set(pipboy.cell_text[:], fmt.tprintf("EXTERIOR CELL: (%d, %d)   ACTIVE CELLS: %d", cache.center_gx, cache.center_gy, len(cache.active_cells)))
+	base.text_set(pipboy.world_stats[:], fmt.tprintf("WORLD: %d REFS  |  %d MESHES  |  %d LANDS", cache.refs_spawned, cache.meshes_built, cache.lands_built))
+	switch g_radio_channel {
+	case 1:  base.text_set(pipboy.radio_status[:], "SIGNAL: DIAMOND CITY RADIO (ON AIR)")
+	case 2:  base.text_set(pipboy.radio_status[:], "SIGNAL: CLASSICAL RADIO (ON AIR)")
+	case:    base.text_set(pipboy.radio_status[:], "SIGNAL: OFF")
+	}
+
+	if players != nil {
+		pit := core.rows(players)
+		for pe, _ in core.each(&pit) {
+			if p, ok := core.get(players, pe); ok {
+				base.text_set(pipboy.hp_text[:], fmt.tprintf("HP %.0f/%.0f", p.health, p.max_health))
+				base.text_set(pipboy.ap_text[:], fmt.tprintf("AP %.0f/%.0f", p.ap, p.max_ap))
+				base.text_set(pipboy.stats_text[:], fmt.tprintf("SHOTS: %d   HITS: %d   INTERACTED: %d   AMMO: %d", p.shots_fired, p.hits, p.interacted_count, p.ammo))
+				if inventories != nil {
+					if inv, iok := core.get(inventories, pe); iok {
+						inv_slots := [6]^[64]u8{&pipboy.inv0, &pipboy.inv1, &pipboy.inv2, &pipboy.inv3, &pipboy.inv4, &pipboy.inv5}
+						cnt := min(int(inv.count), len(inv_slots))
+						pipboy.inv_count = i32(cnt)
+						for i in 0 ..< cnt {
+							it := inv.items[i]
+							base.text_set(inv_slots[i][:], fmt.tprintf("[%s]  %s  (x%d)", base.text_get(it.kind[:]), base.text_get(it.name[:]), it.count))
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+}
