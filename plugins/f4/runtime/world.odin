@@ -133,8 +133,8 @@ ensure_base_materials :: proc(cache: ^F4_Cache, assets: ^host.Assets) {
 	}
 	if cache.terrain_mat == {} {
 		info := asset.MATERIAL_DEFAULTS
-		info.base_color = {0.11, 0.12, 0.10}
-		info.roughness = 0.96
+		info.base_color = {0.05, 0.055, 0.048}
+		info.roughness = 0.98
 		if id, ok := host.assets_material_generate(assets, info); ok {
 			cache.terrain_mat = id
 		}
@@ -219,13 +219,14 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 				if m.alpha_test_ref > 0 {alpha_ref = m.alpha_test_ref}
 				two_sided = two_sided || m.two_sided
 				info.base_color = m.base_color
-				info.roughness = clamp(1.0 - m.smoothness, 0.18, 0.96)
+				// BGSM smoothness multiplies the _s.dds gloss channel (which averages ~0.4-0.6), so scale it to avoid wet/plastic metal
+				info.roughness = clamp(1.0 - m.smoothness * 0.55, 0.42, 0.96)
 				info.specular_color = m.specular_color
-				info.specular_factor = clamp(m.specular_mult, 0.0, 1.0)
+				info.specular_factor = clamp(m.specular_mult * 0.65, 0.0, 0.85)
 				if m.alpha > 0 && m.alpha < 1 {info.opacity = m.alpha}
 				if m.emissive && m.emissive_mult > 0 {
-					// Mirai emission is in physical nits; scale FO4 emissive_mult so lamps visibly glow at dusk
-					info.emission = m.emissive_color * clamp(m.emissive_mult * 45.0, 15.0, 220.0)
+					// Mirai emission is in physical nits; scale FO4 emissive_mult so lamps visibly glow at dusk (EV100 ~11.5)
+					info.emission = m.emissive_color * clamp(m.emissive_mult * 450.0, 300.0, 1800.0)
 				}
 			}
 		}
@@ -641,20 +642,25 @@ ensure_default_scene_rig :: proc(
 	view_vol.exposure.adaptation = 2.5
 
 	if hour >= 18.5 && hour <= 21.5 {
-		// Dusk / twilight (e.g. Save 5 at 20.34h: moody dark-blue twilight + warm pink horizon)
+		// Dusk / twilight (e.g. Save 5 at 20.32h: moody deep-blue twilight + warm pink horizon)
 		t := clamp((hour - 18.5) / 3.0, 0.0, 1.0)
-		sun_pitch = math.lerp(f32(-0.12), f32(-0.015), t)
-		sun_yaw = 1.45
-		sun_cfg.color = {0.92, 0.56, 0.52}
-		sun_cfg.illuminance = math.lerp(f32(12000.0), f32(2400.0), t)
-		sun_cfg.indirect = 0.55
+		sun_pitch = math.lerp(f32(-0.10), f32(-0.012), t)
+		sun_yaw = 1.65
+		sun_cfg.color = {0.88, 0.56, 0.60}
+		sun_cfg.illuminance = math.lerp(f32(3400.0), f32(450.0), t)
+		sun_cfg.indirect = 0.30
 		sky_cfg.atmosphere = true
 		sky_cfg.use_background = false
-		sky_cfg.tint = {0.55, 0.45, 0.72}
-		sky_cfg.background = {18, 16, 30}
-		// Floor min_ev100 so auto-exposure preserves moody dusk contrast instead of lifting shadows to daylight grey
-		view_vol.exposure.min_ev100 = 2.8
-		view_vol.exposure.compensation = -1.15
+		sky_cfg.tint = {0.24, 0.24, 0.48}
+		sky_cfg.background = {10, 12, 24}
+		view_vol.sky_scale = math.lerp(f32(0.32), f32(0.14), t)
+		view_vol.tint = {0.74, 0.86, 1.15}
+		// Manual EV100 (~11.5) matches Fallout 4's deep moody dusk contrast while letting warm streetlamps pop
+		view_vol.exposure.mode = .Manual
+		view_vol.exposure.aperture = 8.0
+		view_vol.exposure.shutter = 1.0 / 45.0
+		view_vol.exposure.iso = 100.0
+		view_vol.exposure.compensation = 0.0
 	} else if hour > 21.5 || hour < 5.0 {
 		// Night (cool moonlight)
 		sun_pitch = -0.45
@@ -713,7 +719,14 @@ ensure_default_scene_rig :: proc(
 		core.commands_add(commands, e_hud, gui.UI_Screen{asset = hud_id})
 	}
 
-	if cameras == nil || core.count(cameras) == 0 {
+	// Replace any scene-default Camera entity so FOV matches Fallout 4 (~52 deg vertical = 80 deg horizontal at 16:9).
+	if cameras != nil && core.count(cameras) > 0 {
+		cit := core.rows(cameras)
+		for ce, _ in core.each(&cit) {
+			core.commands_destroy(commands, ce)
+		}
+	}
+	{
 		e := core.commands_create(commands)
 		core.commands_add(commands, e, core.Transient{})
 		cq := linalg.quaternion_angle_axis_f32(0.35, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(-0.18, {1, 0, 0})
@@ -725,7 +738,7 @@ ensure_default_scene_rig :: proc(
 			scale    = {1, 1, 1},
 		})
 		core.commands_add(commands, e, render.Camera{
-			fov    = 70 * mm.RAD_PER_DEG,
+			fov    = 52 * mm.RAD_PER_DEG,
 			near   = 0.1,
 			active = true,
 		})
@@ -803,12 +816,12 @@ f4_world_tick :: proc(
 				fade := base_rec.light_fade > 0 ? base_rec.light_fade : 1.0
 				core.commands_add(commands, e, render.Point_Light{
 					color      = col,
-					intensity  = clamp(fade * 1400.0, 400.0, 4200.0),
-					range      = clamp(base_rec.light_radius * FO4_TO_METERS * 1.6, 5.0, 26.0),
-					radius     = 0.14,
+					intensity  = clamp(fade * 8500.0, 2400.0, 18000.0),
+					range      = clamp(base_rec.light_radius * FO4_TO_METERS * 1.8, 6.0, 28.0),
+					radius     = 0.16,
 					shadows    = false,
-					indirect   = 0.75,
-					scattering = 0.5,
+					indirect   = 0.85,
+					scattering = 0.65,
 				})
 				append(&cache.spawned_ents, e)
 				cache.lights_spawned += 1

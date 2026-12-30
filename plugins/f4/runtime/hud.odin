@@ -5,6 +5,7 @@ import "core:math"
 import "core:os"
 import "core:strings"
 import "mirai:core"
+import render "mirai:engine/render"
 import "mirai:host"
 import "mirai:platform"
 import gpu "mirai:render"
@@ -15,6 +16,8 @@ F4_HUD_UI_HEX :: "f4000000000000000000000000000001"
 
 @(private="file")
 g_pacing_configured: bool
+@(private="file")
+g_profile_logged_60: bool
 @(private="file")
 g_profile_logged_240: bool
 @(private="file")
@@ -76,16 +79,32 @@ log_gpu_timings :: proc(tag: string, app: ^host.App, cache: core.Ref(F4_Cache), 
 	}
 }
 
-// Configures uncapped presentation (unless F4_VSYNC=1) and optional GPU pass profiling (F4_PROFILE_GPU=1).
-@(step="frame")
+// Configures uncapped presentation (unless F4_VSYNC=1), optional graphics preset override
+// (F4_PRESET=low|medium|high|ultra, F4_NATIVE_RES=1), and GPU pass profiling (F4_PROFILE_GPU=1).
+@(step="frame", before="graphics_preset_sync")
 f4_profile_timings :: proc(
 	app: ^host.App,
+	settings: ^render.Graphics_Settings,
 	cache: core.Ref(F4_Cache),
 	problems: core.Ref(core.Problems),
 ) {
 	if app == nil {return}
 	if !g_pacing_configured && app.device != nil && app.platform != nil {
 		g_pacing_configured = true
+		if settings != nil {
+			preset_env := strings.to_lower(os.get_env("F4_PRESET", context.temp_allocator), context.temp_allocator)
+			switch preset_env {
+			case "low":    render.graphics_preset_apply(settings, .Low)
+			case "medium": render.graphics_preset_apply(settings, .Medium)
+			case "high":   render.graphics_preset_apply(settings, .High)
+			case "ultra":  render.graphics_preset_apply(settings, .Ultra)
+			}
+			if os.get_env("F4_NATIVE_RES", context.temp_allocator) == "1" {
+				settings.resolution = render.RESOLUTION_NATIVE
+				settings.render_scale = 100
+				settings.dynamic_resolution = false
+			}
+		}
 		if os.get_env("F4_VSYNC", context.temp_allocator) != "1" {
 			app.paced = false
 			rhi.swapchain_set_vsync(app.device, false)
@@ -95,7 +114,10 @@ f4_profile_timings :: proc(
 	if app.renderer == nil {return}
 	if os.get_env("F4_PROFILE_GPU", context.temp_allocator) != "1" {return}
 	fr := gpu.renderer_stats(app.renderer).frame
-	if !g_profile_logged_240 && fr >= 240 {
+	if !g_profile_logged_60 && fr >= 60 {
+		g_profile_logged_60 = true
+		log_gpu_timings("f60", app, cache, problems)
+	} else if !g_profile_logged_240 && fr >= 240 {
 		g_profile_logged_240 = true
 		log_gpu_timings("f240", app, cache, problems)
 	} else if !g_profile_logged_500 && fr >= 500 {
