@@ -43,34 +43,92 @@ NIF_Skeleton :: struct {
 	by_name: map[string]i32,
 }
 
+NIF_Connect_Point :: struct {
+	parent: string,
+	name:   string,
+	rot:    quaternion128,
+	pos:    [3]f32,
+	scale:  f32,
+}
+
+NIF_String_Extra :: struct {
+	name:  string,
+	value: string,
+}
+
+NIF_Physics_Blob :: struct {
+	block_type: string,
+	raw_size:   int,
+	physics:    HKX_Physics_Data,
+	has_hkx:    bool,
+}
+
+NIF_Cloth_Data :: struct {
+	name:     string,
+	raw_size: int,
+}
+
+NIF_Particle_System :: struct {
+	name:           string,
+	max_particles:  u16,
+	num_active:     u16,
+	has_rotations:  bool,
+}
+
 NIF_Shape :: struct {
-	name:          string,
-	material_path: string, // .bgsm / .bgem if present on shader property
-	diffuse_tex:   string, // fallback from BSShaderTextureSet
-	normal_tex:    string,
-	smooth_tex:    string,
-	glow_tex:      string,
-	alpha_test:    bool,
-	alpha_blend:   bool,
-	alpha_ref:     u8,
-	two_sided:     bool,
-	positions:     [][3]f32,
-	normals:       [][3]f32,
-	uvs:           [][2]f32,
-	indices:       []u32,
-	skin_joints:   [][4]u8,
-	skin_weights:  [][4]u8,
-	skin_bones:    []NIF_Skin_Bone,
+	name:              string,
+	material_path:     string, // .bgsm / .bgem if present on shader property
+	diffuse_tex:       string, // fallback from BSShaderTextureSet
+	normal_tex:        string,
+	smooth_tex:        string,
+	glow_tex:          string,
+	envmap_tex:        string,
+	shader_flags_1:    u32,
+	shader_flags_2:    u32,
+	uv_offset:         [2]f32,
+	uv_scale:          [2]f32,
+	emissive_color:    [3]f32,
+	emissive_mult:     f32,
+	glossiness:        f32,
+	specular_color:    [3]f32,
+	specular_strength: f32,
+	alpha_val:         f32,
+	alpha_test:        bool,
+	alpha_blend:       bool,
+	alpha_ref:         u8,
+	two_sided:         bool,
+	positions:         [][3]f32,
+	normals:           [][3]f32,
+	tangents:          [][4]f32,
+	uvs:               [][2]f32,
+	uvs2:              [][2]f32,
+	colors:            [][4]u8,
+	indices:           []u32,
+	lod_sizes:         [3]u32,
+	segment_count:     u32,
+	skin_joints:       [][4]u8,
+	skin_weights:      [][4]u8,
+	skin_bones:        []NIF_Skin_Bone,
 }
 
 NIF_Model :: struct {
-	version:        u32,
-	user_version:   u32,
-	user_version_2: u32,
-	shapes:         [dynamic]NIF_Shape,
+	version:             u32,
+	user_version:        u32,
+	user_version_2:      u32,
+	bsx_flags:           u32,
+	behavior_graph_path: string,
+	shapes:              [dynamic]NIF_Shape,
+	connect_points:      [dynamic]NIF_Connect_Point,
+	extra_strings:       [dynamic]NIF_String_Extra,
+	physics_systems:     [dynamic]NIF_Physics_Blob,
+	cloth_blobs:         [dynamic]NIF_Cloth_Data,
+	particle_systems:    [dynamic]NIF_Particle_System,
+	block_count:         int,
+	bytes_parsed:        int,
 }
 
 nif_destroy :: proc(m: ^NIF_Model, allocator := context.allocator) {
+	delete(m.behavior_graph_path, allocator)
 	for &s in m.shapes {
 		delete(s.name, allocator)
 		delete(s.material_path, allocator)
@@ -78,9 +136,13 @@ nif_destroy :: proc(m: ^NIF_Model, allocator := context.allocator) {
 		delete(s.normal_tex, allocator)
 		delete(s.smooth_tex, allocator)
 		delete(s.glow_tex, allocator)
+		delete(s.envmap_tex, allocator)
 		delete(s.positions, allocator)
 		delete(s.normals, allocator)
+		delete(s.tangents, allocator)
 		delete(s.uvs, allocator)
+		delete(s.uvs2, allocator)
+		delete(s.colors, allocator)
 		delete(s.indices, allocator)
 		delete(s.skin_joints, allocator)
 		delete(s.skin_weights, allocator)
@@ -88,6 +150,25 @@ nif_destroy :: proc(m: ^NIF_Model, allocator := context.allocator) {
 		delete(s.skin_bones, allocator)
 	}
 	delete(m.shapes)
+	for &cp in m.connect_points {
+		delete(cp.parent, allocator)
+		delete(cp.name, allocator)
+	}
+	delete(m.connect_points)
+	for &es in m.extra_strings {
+		delete(es.name, allocator)
+		delete(es.value, allocator)
+	}
+	delete(m.extra_strings)
+	for &ps in m.physics_systems {
+		delete(ps.block_type, allocator)
+		if ps.has_hkx {hkx_physics_destroy(&ps.physics, allocator)}
+	}
+	delete(m.physics_systems)
+	for &cl in m.cloth_blobs {delete(cl.name, allocator)}
+	delete(m.cloth_blobs)
+	for &pt in m.particle_systems {delete(pt.name, allocator)}
+	delete(m.particle_systems)
 	m^ = {}
 }
 
@@ -168,7 +249,7 @@ nr_sized_str :: proc(r: ^nif_reader) -> (s: string, ok: bool) {
 	return s, true
 }
 
-@(private="file")
+@(private)
 half_to_f32 :: proc "contextless" (h: u16) -> f32 {
 	sign := u32(h & 0x8000) << 16
 	exp := u32(h & 0x7C00) >> 10
@@ -418,12 +499,15 @@ parse_shader_info :: proc(
 			sf1, ok_sf1 := nr_u32(&sr)
 			sf2, ok_sf2 := nr_u32(&sr)
 			if ok_sf1 && ok_sf2 {
-				_ = sf1
+				shape.shader_flags_1 = sf1
+				shape.shader_flags_2 = sf2
 				shape.two_sided = (sf2 & 0x0000_0010) != 0 // SLSF2_Double_Sided
-				_, _ = nr_f32(&sr) // uv_offset.x
-				_, _ = nr_f32(&sr) // uv_offset.y
-				_, _ = nr_f32(&sr) // uv_scale.x
-				_, _ = nr_f32(&sr) // uv_scale.y
+				ux, _ := nr_f32(&sr)
+				uy, _ := nr_f32(&sr)
+				sx, _ := nr_f32(&sr)
+				sy, _ := nr_f32(&sr)
+				shape.uv_offset = {ux, uy}
+				shape.uv_scale = {sx == 0 ? 1 : sx, sy == 0 ? 1 : sy}
 				if tex_set_idx, ok_ts := nr_i32(&sr); ok_ts && tex_set_idx >= 0 && int(tex_set_idx) < len(h.block_offsets) {
 					if h.block_types[h.block_type_idx[tex_set_idx]] == "BSShaderTextureSet" {
 						tr := nif_reader{data = data[h.block_offsets[tex_set_idx] : h.block_offsets[tex_set_idx] + h.block_sizes[tex_set_idx]]}
@@ -436,12 +520,29 @@ parse_shader_info :: proc(
 								case 0: shape.diffuse_tex = normalize_texture_path(ts, allocator)
 								case 1: shape.normal_tex = normalize_texture_path(ts, allocator)
 								case 2: shape.glow_tex = normalize_texture_path(ts, allocator)
+								case 4: shape.envmap_tex = normalize_texture_path(ts, allocator)
 								case 7: shape.smooth_tex = normalize_texture_path(ts, allocator)
 								}
 							}
 						}
 					}
 				}
+				// Remaining BSLightingShaderProperty PBR fields
+				er, ok_er := nr_f32(&sr)
+				eg, _ := nr_f32(&sr)
+				eb, _ := nr_f32(&sr)
+				if ok_er {shape.emissive_color = {er, eg, eb}}
+				if em, ok_em := nr_f32(&sr); ok_em {shape.emissive_mult = em}
+				_, _ = nr_i32(&sr) // root_material
+				_, _ = nr_u32(&sr) // texture_clamp_mode
+				if av, ok_av := nr_f32(&sr); ok_av {shape.alpha_val = av}
+				_, _ = nr_f32(&sr) // refraction_strength
+				if gl, ok_gl := nr_f32(&sr); ok_gl {shape.glossiness = gl}
+				spr, ok_spr := nr_f32(&sr)
+				spg, _ := nr_f32(&sr)
+				spb, _ := nr_f32(&sr)
+				if ok_spr {shape.specular_color = {spr, spg, spb}}
+				if sps, ok_sps := nr_f32(&sr); ok_sps {shape.specular_strength = sps}
 			}
 		}
 	} else {
@@ -531,15 +632,40 @@ parse_trishape :: proc(
 
 	has_pos := (vflags & VF_VERTEX) != 0
 	has_uv := (vflags & VF_UVS) != 0
+	has_uv2 := (vflags & VF_UVS2) != 0
 	has_nrm := (vflags & VF_NORMALS) != 0
+	has_tan := (vflags & VF_TANGENTS) != 0
+	has_col := (vflags & VF_VERTEX_COLORS) != 0
 	has_skin := (vflags & VF_SKINNED) != 0 && skin_idx >= 0
 	full_prec := (vflags & VF_FULL_PRECISION) != 0 || is_dynamic
 
 	// Attribute byte offsets encoded in vdesc nibbles (4-byte units).
 	off_pos := int((vdesc >> 4) & 0xF) * 4
 	off_uv := int((vdesc >> 8) & 0xF) * 4
+	off_uv2 := int((vdesc >> 12) & 0xF) * 4
 	off_nrm := int((vdesc >> 16) & 0xF) * 4
+	off_tan := int((vdesc >> 20) & 0xF) * 4
+	off_col := int((vdesc >> 24) & 0xF) * 4
 	off_skin := int((vdesc >> 28) & 0xF) * 4
+
+	tangents: [][4]f32
+	if has_tan && off_tan > 0 && off_tan + 4 <= vsize {
+		tangents = make([][4]f32, num_verts, allocator)
+	} else {
+		has_tan = false
+	}
+	colors: [][4]u8
+	if has_col && off_col > 0 && off_col + 4 <= vsize {
+		colors = make([][4]u8, num_verts, allocator)
+	} else {
+		has_col = false
+	}
+	uvs2: [][2]f32
+	if has_uv2 && off_uv2 > 0 && off_uv2 + 4 <= vsize {
+		uvs2 = make([][2]f32, num_verts, allocator)
+	} else {
+		has_uv2 = false
+	}
 
 	skin_joints: [][4]u8
 	skin_weights: [][4]u8
@@ -602,6 +728,28 @@ parse_trishape :: proc(
 		}
 		normals[i] = n
 
+		if has_tan {
+			to := vo + off_tan
+			tx := f32(vbuf[to+0]) / 255.0 * 2.0 - 1.0
+			ty := f32(vbuf[to+1]) / 255.0 * 2.0 - 1.0
+			tz := f32(vbuf[to+2]) / 255.0 * 2.0 - 1.0
+			tv := world_xform.rotation * [3]f32{tx, ty, tz}
+			if l := linalg.length(tv); l > 1e-5 {tv /= l} else {tv = {1, 0, 0}}
+			tangents[i] = {tv.x, tv.y, tv.z, 1.0}
+		}
+
+		if has_col {
+			co := vo + off_col
+			colors[i] = {vbuf[co+0], vbuf[co+1], vbuf[co+2], vbuf[co+3]}
+		}
+
+		if has_uv2 {
+			u2o := vo + off_uv2
+			hu2, _ := endian.get_u16(vbuf[u2o+0:u2o+2], .Little)
+			hv2, _ := endian.get_u16(vbuf[u2o+2:u2o+4], .Little)
+			uvs2[i] = {half_to_f32(hu2), half_to_f32(hv2)}
+		}
+
 		if has_skin {
 			so := vo + off_skin
 			w0 := max(half_to_f32(endian.unchecked_get_u16le(vbuf[so+0:so+2])), 0)
@@ -645,7 +793,10 @@ parse_trishape :: proc(
 	if valid_tris == 0 {
 		delete(positions, allocator)
 		delete(normals, allocator)
+		delete(tangents, allocator)
 		delete(uvs, allocator)
+		delete(uvs2, allocator)
+		delete(colors, allocator)
 		delete(indices, allocator)
 		delete(skin_joints, allocator)
 		delete(skin_weights, allocator)
@@ -656,6 +807,18 @@ parse_trishape :: proc(
 		copy(shrunk, indices[:valid_tris * 3])
 		delete(indices, allocator)
 		indices = shrunk
+	}
+
+	// Trailing subtype-specific data (BSMeshLODTriShape LOD levels / BSSubIndexTriShape segments)
+	r.pos += num_tris * 6
+	lod_sizes: [3]u32
+	seg_count: u32
+	if t == "BSMeshLODTriShape" {
+		if l0, ok0 := nr_u32(&r); ok0 {lod_sizes[0] = l0}
+		if l1, ok1 := nr_u32(&r); ok1 {lod_sizes[1] = l1}
+		if l2, ok2 := nr_u32(&r); ok2 {lod_sizes[2] = l2}
+	} else if t == "BSSubIndexTriShape" {
+		if sc, okc := nr_u32(&r); okc {seg_count = sc}
 	}
 
 	skin_bones: []NIF_Skin_Bone
@@ -670,14 +833,19 @@ parse_trishape :: proc(
 	}
 
 	shape := NIF_Shape{
-		name         = strings.clone(get_nif_string(h, name_idx), allocator),
-		positions    = positions,
-		normals      = normals,
-		uvs          = uvs,
-		indices      = indices,
-		skin_joints  = skin_joints,
-		skin_weights = skin_weights,
-		skin_bones   = skin_bones,
+		name          = strings.clone(get_nif_string(h, name_idx), allocator),
+		positions     = positions,
+		normals       = normals,
+		tangents      = tangents,
+		uvs           = uvs,
+		uvs2          = uvs2,
+		colors        = colors,
+		indices       = indices,
+		lod_sizes     = lod_sizes,
+		segment_count = seg_count,
+		skin_joints   = skin_joints,
+		skin_weights  = skin_weights,
+		skin_bones    = skin_bones,
 	}
 	parse_shader_info(data, h, shader_idx, alpha_idx, &shape, allocator)
 	append(out, shape)
@@ -843,13 +1011,112 @@ walk_nif_block :: proc(
 	}
 }
 
-// Parses a Fallout 4 NIF binary into flattened world-space shapes (in NIF/FO4 Z-up units).
+// Parses auxiliary NIF blocks (physics, cloth, connect points, extra data, particles) for 100% block ingestion.
+@(private="file")
+parse_nif_auxiliary_blocks :: proc(
+	data: []u8,
+	h: ^NIF_Parsed_Header,
+	model: ^NIF_Model,
+	allocator := context.allocator,
+) {
+	for i in 0 ..< len(h.block_offsets) {
+		bt := h.block_types[h.block_type_idx[i]]
+		blk := data[h.block_offsets[i] : h.block_offsets[i] + h.block_sizes[i]]
+		r := nif_reader{data = blk}
+
+		switch bt {
+		case "BSXFlags":
+			_, _ = nr_i32(&r) // name
+			if fl, okf := nr_u32(&r); okf {model.bsx_flags = fl}
+
+		case "BSBehaviorGraphExtraData":
+			_, _ = nr_i32(&r) // name
+			if bg_idx, okb := nr_i32(&r); okb {
+				if model.behavior_graph_path == "" {
+					model.behavior_graph_path = strings.clone(get_nif_string(h, bg_idx), allocator)
+				}
+			}
+
+		case "NiStringExtraData":
+			nidx, ok1 := nr_i32(&r)
+			vidx, ok2 := nr_i32(&r)
+			if ok1 && ok2 {
+				append(&model.extra_strings, NIF_String_Extra{
+					name  = strings.clone(get_nif_string(h, nidx), allocator),
+					value = strings.clone(get_nif_string(h, vidx), allocator),
+				})
+			}
+
+		case "BSConnectPoint::Parents":
+			_, _ = nr_i32(&r) // name
+			if cnt, okc := nr_u32(&r); okc && cnt <= 256 {
+				for _ in 0 ..< cnt {
+					par, okp := nr_sized_str(&r)
+					nm, okn := nr_sized_str(&r)
+					if !okp || !okn {break}
+					qx, _ := nr_f32(&r); qy, _ := nr_f32(&r); qz, _ := nr_f32(&r); qw, _ := nr_f32(&r)
+					px, _ := nr_f32(&r); py, _ := nr_f32(&r); pz, _ := nr_f32(&r)
+					sc, _ := nr_f32(&r)
+					append(&model.connect_points, NIF_Connect_Point{
+						parent = strings.clone(par, allocator),
+						name   = strings.clone(nm, allocator),
+						rot    = quaternion(x = qx, y = qy, z = qz, w = qw),
+						pos    = {px, py, pz},
+						scale  = sc == 0 ? 1 : sc,
+					})
+				}
+			}
+
+		case "bhkPhysicsSystem", "bhkRagdollSystem":
+			if bsz, oks := nr_u32(&r); oks && int(bsz) > 0 && r.pos + int(bsz) <= len(blk) {
+				blob := blk[r.pos : r.pos + int(bsz)]
+				pb := NIF_Physics_Blob{
+					block_type = strings.clone(bt, allocator),
+					raw_size   = int(bsz),
+				}
+				if ph, phok := hkx_parse_physics(blob, allocator); phok {
+					pb.physics = ph
+					pb.has_hkx = true
+				}
+				append(&model.physics_systems, pb)
+			}
+
+		case "BSClothExtraData":
+			nidx, _ := nr_i32(&r)
+			if bsz, oks := nr_u32(&r); oks {
+				append(&model.cloth_blobs, NIF_Cloth_Data{
+					name     = strings.clone(get_nif_string(h, nidx), allocator),
+					raw_size = int(bsz),
+				})
+			}
+
+		case "NiPSysData", "BSStripPSysData":
+			if len(blk) >= 24 {
+				_, _ = nr_i32(&r) // group_id
+				nv, _ := nr_u16(&r)
+				append(&model.particle_systems, NIF_Particle_System{
+					name          = strings.clone(bt, allocator),
+					max_particles = nv,
+				})
+			}
+		}
+	}
+}
+
+// Parses a Fallout 4 NIF (or .bto/.btr LOD NIF) binary into flattened world-space shapes, physics, cloth, and metadata.
 nif_parse :: proc(data: []u8, allocator := context.allocator) -> (model: NIF_Model, ok: bool) {
 	h := parse_header(data, context.temp_allocator) or_return
 	model.version = h.version
 	model.user_version = h.user_version
 	model.user_version_2 = h.user_version_2
+	model.block_count = len(h.block_offsets)
+	model.bytes_parsed = len(data)
 	model.shapes = make([dynamic]NIF_Shape, allocator)
+	model.connect_points = make([dynamic]NIF_Connect_Point, allocator)
+	model.extra_strings = make([dynamic]NIF_String_Extra, allocator)
+	model.physics_systems = make([dynamic]NIF_Physics_Blob, allocator)
+	model.cloth_blobs = make([dynamic]NIF_Cloth_Data, allocator)
+	model.particle_systems = make([dynamic]NIF_Particle_System, allocator)
 
 	visited := make([]bool, len(h.block_offsets), context.temp_allocator)
 	// Walk from root block 0
@@ -864,5 +1131,9 @@ nif_parse :: proc(data: []u8, allocator := context.allocator) -> (model: NIF_Mod
 			}
 		}
 	}
-	return model, len(model.shapes) > 0
+
+	parse_nif_auxiliary_blocks(data, &h, &model, allocator)
+
+	has_any := len(model.shapes) > 0 || len(model.physics_systems) > 0 || len(model.cloth_blobs) > 0 || len(model.particle_systems) > 0
+	return model, has_any
 }

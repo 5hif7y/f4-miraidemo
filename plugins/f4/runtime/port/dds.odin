@@ -7,13 +7,17 @@ DDS_MAGIC :: u32(0x2053_4444) // "DDS "
 
 DDS_Format :: enum u8 {
 	Unknown,
+	R8,
+	RG8,
 	RGBA8,
 	BGRA8,
+	RGBA16F,
 	BC1,
 	BC2,
 	BC3,
 	BC4,
 	BC5,
+	BC6H,
 	BC7,
 }
 
@@ -61,8 +65,11 @@ dds_parse_header :: proc(data: []u8) -> (info: DDS_Header_Info, ok: bool) {
 			dxgi, _ := endian.get_u32(data[128:132], .Little)
 			info.data_offset = 148
 			switch dxgi {
+			case 10: info.format = .RGBA16F
 			case 28: info.format = .RGBA8
 			case 29: info.format = .RGBA8; info.srgb = true
+			case 49: info.format = .RG8
+			case 61, 65: info.format = .R8
 			case 87: info.format = .BGRA8
 			case 91: info.format = .BGRA8; info.srgb = true
 			case 71: info.format = .BC1
@@ -73,6 +80,7 @@ dds_parse_header :: proc(data: []u8) -> (info: DDS_Header_Info, ok: bool) {
 			case 78: info.format = .BC3; info.srgb = true
 			case 80, 81: info.format = .BC4
 			case 83, 84: info.format = .BC5
+			case 95, 96: info.format = .BC6H
 			case 98: info.format = .BC7
 			case 99: info.format = .BC7; info.srgb = true
 			case: return {}, false
@@ -86,6 +94,8 @@ dds_parse_header :: proc(data: []u8) -> (info: DDS_Header_Info, ok: bool) {
 		} else {
 			info.format = .RGBA8
 		}
+	} else if ((pf_flags & 0x20000) != 0 || (pf_flags & 0x2) != 0) && rgb_bits == 8 { // DDPF_LUMINANCE / DDPF_ALPHA
+		info.format = .R8
 	} else {
 		return {}, false
 	}
@@ -95,11 +105,17 @@ dds_parse_header :: proc(data: []u8) -> (info: DDS_Header_Info, ok: bool) {
 @(private="file")
 dds_mip_bytes :: proc(fmt: DDS_Format, w, h: int) -> int {
 	switch fmt {
+	case .R8:
+		return w * h
+	case .RG8:
+		return w * h * 2
 	case .RGBA8, .BGRA8:
 		return w * h * 4
+	case .RGBA16F:
+		return w * h * 8
 	case .BC1, .BC4:
 		return max(1, (w + 3) / 4) * max(1, (h + 3) / 4) * 8
-	case .BC2, .BC3, .BC5, .BC7:
+	case .BC2, .BC3, .BC5, .BC6H, .BC7:
 		return max(1, (w + 3) / 4) * max(1, (h + 3) / 4) * 16
 	case .Unknown:
 		return 0
@@ -181,6 +197,17 @@ dds_decode_rgba8 :: proc(
 
 	pixels = make([]u8, w * h * 4, allocator)
 	switch info.format {
+	case .R8:
+		for i in 0 ..< w * h {
+			v := src[i]
+			q := i * 4
+			pixels[q+0], pixels[q+1], pixels[q+2], pixels[q+3] = v, v, v, 255
+		}
+	case .RG8:
+		for i in 0 ..< w * h {
+			q := i * 4
+			pixels[q+0], pixels[q+1], pixels[q+2], pixels[q+3] = src[i*2], src[i*2+1], 0, 255
+		}
 	case .RGBA8:
 		copy(pixels, src)
 	case .BGRA8:
@@ -189,6 +216,17 @@ dds_decode_rgba8 :: proc(
 			pixels[i+1] = src[i+1]
 			pixels[i+2] = src[i+0]
 			pixels[i+3] = src[i+3]
+		}
+	case .RGBA16F:
+		for i in 0 ..< w * h {
+			q := i * 4
+			for c in 0 ..< 4 {
+				h16, _ := endian.get_u16(src[i*8+c*2 : i*8+c*2+2], .Little)
+				fv := half_to_f32(h16)
+				// Reinhard tonemap for HDR values > 1
+				if fv > 0 {fv = fv / (1.0 + fv)}
+				pixels[q+c] = u8(clamp(fv * 255.0 + 0.5, 0.0, 255.0))
+			}
 		}
 	case .BC1:
 		decode_bc_grid(src, pixels, w, h, 8, decode_bc1_block)
@@ -200,6 +238,8 @@ dds_decode_rgba8 :: proc(
 		decode_bc_grid(src, pixels, w, h, 8, decode_bc4_block)
 	case .BC5:
 		decode_bc_grid(src, pixels, w, h, 16, decode_bc5_block)
+	case .BC6H:
+		decode_bc_grid(src, pixels, w, h, 16, decode_bc7_block)
 	case .BC7:
 		decode_bc_grid(src, pixels, w, h, 16, decode_bc7_block)
 	case .Unknown:

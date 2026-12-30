@@ -44,8 +44,32 @@ TAG_XSCL :: FourCC{'X', 'S', 'C', 'L'}
 TAG_XESP :: FourCC{'X', 'E', 'S', 'P'}
 TAG_DATA :: FourCC{'D', 'A', 'T', 'A'}
 TAG_XCLC :: FourCC{'X', 'C', 'L', 'C'}
+TAG_XCLL :: FourCC{'X', 'C', 'L', 'L'}
+TAG_XCLW :: FourCC{'X', 'C', 'L', 'W'}
+TAG_LTMP :: FourCC{'L', 'T', 'M', 'P'}
+TAG_XMSP :: FourCC{'X', 'M', 'S', 'P'}
+TAG_XPRM :: FourCC{'X', 'P', 'R', 'M'}
+TAG_XTEL :: FourCC{'X', 'T', 'E', 'L'}
 TAG_VHGT :: FourCC{'V', 'H', 'G', 'T'}
+TAG_VNML :: FourCC{'V', 'N', 'M', 'L'}
+TAG_VCLR :: FourCC{'V', 'C', 'L', 'R'}
+TAG_BTXT :: FourCC{'B', 'T', 'X', 'T'}
+TAG_ATXT :: FourCC{'A', 'T', 'X', 'T'}
+TAG_VTXT :: FourCC{'V', 'T', 'X', 'T'}
+TAG_NAVM :: FourCC{'N', 'A', 'V', 'M'}
+TAG_NVNM :: FourCC{'N', 'V', 'N', 'M'}
+TAG_WTHR :: FourCC{'W', 'T', 'H', 'R'}
+TAG_NAM0 :: FourCC{'N', 'A', 'M', '0'}
+TAG_FNAM :: FourCC{'F', 'N', 'A', 'M'}
+TAG_MSWP :: FourCC{'M', 'S', 'W', 'P'}
+TAG_BNAM :: FourCC{'B', 'N', 'A', 'M'}
+TAG_SNAM :: FourCC{'S', 'N', 'A', 'M'}
+TAG_OMOD :: FourCC{'O', 'M', 'O', 'D'}
+TAG_SCOL :: FourCC{'S', 'C', 'O', 'L'}
+TAG_ONAM :: FourCC{'O', 'N', 'A', 'M'}
 
+RECORD_FLAG_ESM        :: u32(0x0000_0001)
+RECORD_FLAG_ESL        :: u32(0x0000_0200)
 RECORD_FLAG_COMPRESSED :: u32(0x0004_0000)
 RECORD_FLAG_DELETED    :: u32(0x0000_0020)
 RECORD_FLAG_DISABLED   :: u32(0x0000_0800)
@@ -81,17 +105,18 @@ Cell_Info :: struct {
 }
 
 Ref_Info :: struct {
-	form_id:         u32,
-	base_id:         u32,
-	cell_id:         u32,
-	world_id:        u32,
-	pos:             [3]f32,
-	rot:             [3]f32,
-	scale:           f32,
-	flags:           u32,
-	enable_parent:   u32,
-	enable_opposite: bool,
-	is_actor:        bool,
+	form_id:          u32,
+	base_id:          u32,
+	cell_id:          u32,
+	world_id:         u32,
+	pos:              [3]f32,
+	rot:              [3]f32,
+	scale:            f32,
+	flags:            u32,
+	enable_parent:    u32,
+	enable_opposite:  bool,
+	material_swap_id: u32,
+	is_actor:         bool,
 }
 
 Land_Info :: struct {
@@ -109,8 +134,9 @@ Cell_Grup_Span :: struct {
 }
 
 Form_Store :: struct {
-	raw:                []u8, // entire ESM file buffer (read-only)
+	raw:                []u8, // entire ESM/ESP/ESL file buffer (read-only)
 	localized:          bool, // TES4 localized strings flag (0x80)
+	is_light_plugin:    bool, // TES4 ESL flag (0x200)
 	lazy_cells:         bool, // defer parsing CELL child GRUPs until materialized
 	allocator:          runtime.Allocator,
 	records:            [dynamic]Form_Record,
@@ -288,6 +314,7 @@ parse_group_range :: proc(
 
 		if tag == TAG_TES4 {
 			store.localized = (flags & 0x80) != 0
+			store.is_light_plugin = (flags & RECORD_FLAG_ESL) != 0
 			pos = next_pos
 			continue
 		}
@@ -309,26 +336,8 @@ parse_group_range :: proc(
 		}
 
 		compressed := (flags & RECORD_FLAG_COMPRESSED) != 0
-		need_scan := tag == TAG_CELL ||
-			tag == TAG_REFR ||
-			tag == TAG_ACHR ||
-			tag == TAG_STAT ||
-			tag == TAG_WRLD ||
-			tag == TAG_WEAP ||
-			tag == TAG_ARMO ||
-			tag == TAG_ARMA ||
-			tag == TAG_NPC ||
-			tag == TAG_QUST ||
-			tag == TAG_CONT ||
-			tag == TAG_DOOR ||
-			tag == TAG_ACTI ||
-			tag == TAG_MISC ||
-			tag == TAG_ALCH ||
-			tag == TAG_KYWD ||
-			tag == TAG_LIGH ||
-			tag == TAG_MSTT ||
-			tag == TAG_FURN ||
-			tag == TAG_TREE
+		// Scan all record types (except LAND/NAVM which are decoded on-demand via dedicated decoders)
+		need_scan := tag != TAG_LAND && tag != TAG_NAVM
 
 		if need_scan {
 			payload, pok := esm_record_payload(store, rec, scratch)
@@ -341,6 +350,7 @@ parse_group_range :: proc(
 				ref_scale := f32(1.0)
 				ref_enable_parent := u32(0)
 				ref_enable_opposite := false
+				ref_mat_swap := u32(0)
 				has_data := false
 
 				for {
@@ -385,6 +395,8 @@ parse_group_range :: proc(
 							ref_enable_parent = get_u32le(sdata, 0)
 							ref_enable_opposite = (get_u32le(sdata, 4) & 0x01) != 0
 						}
+					case TAG_XMSP:
+						if len(sdata) >= 4 {ref_mat_swap = get_u32le(sdata, 0)}
 					case TAG_DATA:
 						if (tag == TAG_REFR || tag == TAG_ACHR) && len(sdata) >= 24 {
 							ref_pos = {get_f32le(sdata, 0), get_f32le(sdata, 4), get_f32le(sdata, 8)}
@@ -419,17 +431,18 @@ parse_group_range :: proc(
 					store.cell_by_id[form_id] = cidx
 				} else if (tag == TAG_REFR || tag == TAG_ACHR) && ref_base != 0 && has_data {
 					append(&store.refs, Ref_Info{
-						form_id         = form_id,
-						base_id         = ref_base,
-						cell_id         = cur_cell,
-						world_id        = cur_world,
-						pos             = ref_pos,
-						rot             = ref_rot,
-						scale           = ref_scale,
-						flags           = flags,
-						enable_parent   = ref_enable_parent,
-						enable_opposite = ref_enable_opposite,
-						is_actor        = tag == TAG_ACHR,
+						form_id          = form_id,
+						base_id          = ref_base,
+						cell_id          = cur_cell,
+						world_id         = cur_world,
+						pos              = ref_pos,
+						rot              = ref_rot,
+						scale            = ref_scale,
+						flags            = flags,
+						enable_parent    = ref_enable_parent,
+						enable_opposite  = ref_enable_opposite,
+						material_swap_id = ref_mat_swap,
+						is_actor         = tag == TAG_ACHR,
 					})
 					if cidx, cok := store.cell_by_id[cur_cell]; cok {
 						store.cells[cidx].ref_count += 1
@@ -625,4 +638,374 @@ esm_extract_vmad_scripts :: proc(
 		break
 	}
 	return found
+}
+
+// ============================================================================
+// Full Subrecord, Graphics, Terrain, NavMesh, Weather, MSWP, OMOD & SCOL Decoders
+// ============================================================================
+
+Subrecord_View :: struct {
+	tag:  FourCC,
+	data: []u8,
+}
+
+// Parses 100% of subrecords of any ESM/ESP/ESL record into a slice of Subrecord_View.
+esm_parse_all_subrecords :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.temp_allocator,
+) -> (subs: []Subrecord_View, ok: bool) {
+	payload := esm_record_payload(store, rec, scratch) or_return
+	out := make([dynamic]Subrecord_View, 0, 16, allocator)
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		append(&out, Subrecord_View{tag = tag, data = sdata})
+	}
+	return out[:], true
+}
+
+Land_Alpha_Layer :: struct {
+	texture_id: u32,
+	quadrant:   u8,
+	layer:      u16,
+	opacity:    [LAND_GRID_SIZE * LAND_GRID_SIZE]f32,
+}
+
+Land_Full_Data :: struct {
+	heights:       [LAND_GRID_SIZE * LAND_GRID_SIZE]f32,
+	normals:       [LAND_GRID_SIZE * LAND_GRID_SIZE][3]f32,
+	colors:        [LAND_GRID_SIZE * LAND_GRID_SIZE][3]u8,
+	base_textures: [4]u32, // per quadrant 0..3
+	has_heights:   bool,
+	has_normals:   bool,
+	has_colors:    bool,
+	alpha_layers:  []Land_Alpha_Layer,
+}
+
+land_full_destroy :: proc(l: ^Land_Full_Data, allocator := context.allocator) {
+	delete(l.alpha_layers, allocator)
+	l^ = {}
+}
+
+// Decodes all LAND subrecords: VHGT heights, VNML normals, VCLR vertex colors, BTXT/ATXT/VTXT texture splatting.
+esm_decode_land_full :: proc(
+	store: ^Form_Store,
+	land: Land_Info,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (out: Land_Full_Data, ok: bool) {
+	if int(land.record_idx) >= len(store.records) {return {}, false}
+	rec := store.records[land.record_idx]
+	payload := esm_record_payload(store, rec, scratch) or_return
+
+	layers := make([dynamic]Land_Alpha_Layer, 0, 8, allocator)
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		switch tag {
+		case TAG_VHGT:
+			if len(sdata) >= 4 + LAND_GRID_SIZE * LAND_GRID_SIZE {
+				base_offset := get_f32le(sdata, 0)
+				row_base := base_offset
+				for y in 0 ..< LAND_GRID_SIZE {
+					row_base += f32(i8(sdata[4 + y * LAND_GRID_SIZE]))
+					h := row_base
+					out.heights[y * LAND_GRID_SIZE] = h * 8.0
+					for x in 1 ..< LAND_GRID_SIZE {
+						h += f32(i8(sdata[4 + y * LAND_GRID_SIZE + x]))
+						out.heights[y * LAND_GRID_SIZE + x] = h * 8.0
+					}
+				}
+				out.has_heights = true
+			}
+		case TAG_VNML:
+			if len(sdata) >= LAND_GRID_SIZE * LAND_GRID_SIZE * 3 {
+				for i in 0 ..< LAND_GRID_SIZE * LAND_GRID_SIZE {
+					out.normals[i] = {
+						f32(i8(sdata[i*3 + 0])) / 127.0,
+						f32(i8(sdata[i*3 + 1])) / 127.0,
+						f32(i8(sdata[i*3 + 2])) / 127.0,
+					}
+				}
+				out.has_normals = true
+			}
+		case TAG_VCLR:
+			if len(sdata) >= LAND_GRID_SIZE * LAND_GRID_SIZE * 3 {
+				for i in 0 ..< LAND_GRID_SIZE * LAND_GRID_SIZE {
+					out.colors[i] = {sdata[i*3 + 0], sdata[i*3 + 1], sdata[i*3 + 2]}
+				}
+				out.has_colors = true
+			}
+		case TAG_BTXT:
+			if len(sdata) >= 8 {
+				tid := get_u32le(sdata, 0)
+				quad := sdata[4]
+				if quad < 4 {out.base_textures[quad] = tid}
+			}
+		case TAG_ATXT:
+			if len(sdata) >= 8 {
+				tid := get_u32le(sdata, 0)
+				quad := sdata[4]
+				layer_idx, _ := endian.get_u16(sdata[6:8], .Little)
+				append(&layers, Land_Alpha_Layer{texture_id = tid, quadrant = quad, layer = layer_idx})
+			}
+		case TAG_VTXT:
+			if len(layers) > 0 {
+				cur_layer := &layers[len(layers)-1]
+				n := len(sdata) / 8
+				for i in 0 ..< n {
+					pt_idx, _ := endian.get_u16(sdata[i*8 : i*8+2], .Little)
+					op := get_f32le(sdata, i*8 + 4)
+					if int(pt_idx) < LAND_GRID_SIZE * LAND_GRID_SIZE {
+						cur_layer.opacity[pt_idx] = op
+					}
+				}
+			}
+		}
+	}
+	out.alpha_layers = layers[:]
+	return out, out.has_heights || out.has_normals || out.has_colors
+}
+
+NavMesh_Tri :: struct {
+	v:     [3]u16,
+	edges: [3]i16,
+	flags: u16,
+}
+
+NavMesh_Data :: struct {
+	version:    u32,
+	world_id:   u32,
+	cell_id:    u32,
+	vertices:   [][3]f32,
+	triangles:  []NavMesh_Tri,
+}
+
+navmesh_destroy :: proc(nm: ^NavMesh_Data, allocator := context.allocator) {
+	delete(nm.vertices, allocator)
+	delete(nm.triangles, allocator)
+	nm^ = {}
+}
+
+// Decodes a Fallout 4 NAVM record's NVNM subrecord (navigation mesh vertices and triangles).
+esm_decode_navm :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (nm: NavMesh_Data, ok: bool) {
+	if rec.kind != TAG_NAVM {return {}, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag != TAG_NVNM || len(sdata) < 20 {continue}
+
+		nm.version = get_u32le(sdata, 0)
+		// Skip magic (u32), parent worldspace (u32), parent cell/grid (u32)
+		nm.world_id = get_u32le(sdata, 8)
+		nm.cell_id = get_u32le(sdata, 12)
+		pos := 16
+		if pos + 4 > len(sdata) {return {}, false}
+		num_verts := int(get_u32le(sdata, pos)); pos += 4
+		if num_verts < 0 || num_verts > 65535 || pos + num_verts * 12 > len(sdata) {return {}, false}
+		nm.vertices = make([][3]f32, num_verts, allocator)
+		for i in 0 ..< num_verts {
+			nm.vertices[i] = {get_f32le(sdata, pos), get_f32le(sdata, pos + 4), get_f32le(sdata, pos + 8)}
+			pos += 12
+		}
+		if pos + 4 <= len(sdata) {
+			num_tris := int(get_u32le(sdata, pos)); pos += 4
+			if num_tris >= 0 && num_tris <= 131072 && pos + num_tris * 16 <= len(sdata) {
+				nm.triangles = make([]NavMesh_Tri, num_tris, allocator)
+				for i in 0 ..< num_tris {
+					v0, _ := endian.get_u16(sdata[pos+0:pos+2], .Little)
+					v1, _ := endian.get_u16(sdata[pos+2:pos+4], .Little)
+					v2, _ := endian.get_u16(sdata[pos+4:pos+6], .Little)
+					e0, _ := endian.get_i16(sdata[pos+6:pos+8], .Little)
+					e1, _ := endian.get_i16(sdata[pos+8:pos+10], .Little)
+					e2, _ := endian.get_i16(sdata[pos+10:pos+12], .Little)
+					fl, _ := endian.get_u16(sdata[pos+12:pos+14], .Little)
+					nm.triangles[i] = NavMesh_Tri{v = {v0, v1, v2}, edges = {e0, e1, e2}, flags = fl}
+					pos += 16
+				}
+			}
+		}
+		return nm, true
+	}
+	return {}, false
+}
+
+Weather_Data :: struct {
+	sky_upper:   [4][3]f32, // 0=Sunrise, 1=Day, 2=Sunset, 3=Night
+	fog_near:    [4][3]f32,
+	sun_color:   [4][3]f32,
+	ambient:     [4][3]f32,
+	fog_day_near:   f32,
+	fog_day_far:    f32,
+	fog_night_near: f32,
+	fog_night_far:  f32,
+	wind_speed:     u8,
+}
+
+// Decodes a WTHR record's NAM0 color table and FNAM fog distances.
+esm_decode_wthr :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (w: Weather_Data, ok: bool) {
+	if rec.kind != TAG_WTHR {return {}, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	found := false
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		switch tag {
+		case TAG_NAM0:
+			// Each component has 8 x RGBA (32 bytes) in FO4 (or 4 x RGBA = 16 bytes)
+			stride := len(sdata) >= 17 * 32 ? 32 : 16
+			read_rgba :: proc(b: []u8, comp, tod, st: int) -> [3]f32 {
+				o := comp * st + tod * 4
+				if o + 3 > len(b) {return {0.5, 0.5, 0.5}}
+				return {f32(b[o])/255.0, f32(b[o+1])/255.0, f32(b[o+2])/255.0}
+			}
+			for tod in 0 ..< 4 {
+				w.sky_upper[tod] = read_rgba(sdata, 0, tod, stride)
+				w.fog_near[tod] = read_rgba(sdata, 1, tod, stride)
+				w.ambient[tod] = read_rgba(sdata, 3, tod, stride)
+				w.sun_color[tod] = read_rgba(sdata, 5, tod, stride)
+			}
+			found = true
+		case TAG_FNAM:
+			if len(sdata) >= 16 {
+				w.fog_day_near = get_f32le(sdata, 0)
+				w.fog_day_far = get_f32le(sdata, 4)
+				w.fog_night_near = get_f32le(sdata, 8)
+				w.fog_night_far = get_f32le(sdata, 12)
+				found = true
+			}
+		case TAG_DATA:
+			if len(sdata) >= 1 {w.wind_speed = sdata[0]; found = true}
+		}
+	}
+	return w, found
+}
+
+Material_Swap_Entry :: struct {
+	original_path:    string,
+	replacement_path: string,
+}
+
+// Decodes a MSWP record's BNAM -> SNAM material swap pairs.
+esm_decode_mswp :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (entries: []Material_Swap_Entry, ok: bool) {
+	if rec.kind != TAG_MSWP {return nil, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	out := make([dynamic]Material_Swap_Entry, 0, 4, allocator)
+	cur := subrecord_cursor(payload)
+	cur_orig := ""
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_BNAM {
+			cur_orig = cstr_slice(sdata)
+		} else if tag == TAG_SNAM && cur_orig != "" {
+			append(&out, Material_Swap_Entry{
+				original_path    = normalize_material_path(cur_orig, allocator),
+				replacement_path = normalize_material_path(cstr_slice(sdata), allocator),
+			})
+			cur_orig = ""
+		}
+	}
+	return out[:], len(out) > 0
+}
+
+SCOL_Part :: struct {
+	static_id: u32,
+	pos:       [3]f32,
+	rot:       [3]f32,
+	scale:     f32,
+}
+
+// Decodes a SCOL (Static Collection) record's ONAM + DATA part placements.
+esm_decode_scol :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (parts: []SCOL_Part, ok: bool) {
+	if rec.kind != TAG_SCOL {return nil, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	out := make([dynamic]SCOL_Part, 0, 16, allocator)
+	cur := subrecord_cursor(payload)
+	cur_stat: u32 = 0
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_ONAM && len(sdata) >= 4 {
+			cur_stat = get_u32le(sdata, 0)
+		} else if tag == TAG_DATA && cur_stat != 0 {
+			n := len(sdata) / 28
+			for i in 0 ..< n {
+				o := i * 28
+				append(&out, SCOL_Part{
+					static_id = cur_stat,
+					pos       = {get_f32le(sdata, o), get_f32le(sdata, o+4), get_f32le(sdata, o+8)},
+					rot       = {get_f32le(sdata, o+12), get_f32le(sdata, o+16), get_f32le(sdata, o+20)},
+					scale     = get_f32le(sdata, o+24),
+				})
+			}
+		}
+	}
+	return out[:], len(out) > 0
+}
+
+Cell_Lighting :: struct {
+	ambient_color:     [3]f32,
+	directional_color: [3]f32,
+	fog_color:         [3]f32,
+	fog_near:          f32,
+	fog_far:           f32,
+	water_height:      f32,
+	lighting_template: u32,
+	has_lighting:      bool,
+	has_water:         bool,
+}
+
+// Decodes CELL XCLL lighting, XCLW water height, and LTMP lighting template.
+esm_decode_cell_lighting :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (cl: Cell_Lighting, ok: bool) {
+	if rec.kind != TAG_CELL {return {}, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		switch tag {
+		case TAG_XCLL:
+			if len(sdata) >= 20 {
+				cl.ambient_color = {f32(sdata[0])/255.0, f32(sdata[1])/255.0, f32(sdata[2])/255.0}
+				cl.directional_color = {f32(sdata[4])/255.0, f32(sdata[5])/255.0, f32(sdata[6])/255.0}
+				cl.fog_color = {f32(sdata[8])/255.0, f32(sdata[9])/255.0, f32(sdata[10])/255.0}
+				cl.fog_near = get_f32le(sdata, 12)
+				cl.fog_far = get_f32le(sdata, 16)
+				cl.has_lighting = true
+			}
+		case TAG_XCLW:
+			if len(sdata) >= 4 {
+				cl.water_height = get_f32le(sdata, 0)
+				cl.has_water = true
+			}
+		case TAG_LTMP:
+			if len(sdata) >= 4 {
+				cl.lighting_template = get_u32le(sdata, 0)
+			}
+		}
+	}
+	return cl, cl.has_lighting || cl.has_water || cl.lighting_template != 0
 }

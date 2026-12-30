@@ -10,6 +10,82 @@ import "core:strings"
 //   - hkaAnimationBinding
 //   - hkaSplineCompressedAnimation (with Cox-de Boor B-Spline evaluation)
 
+HKX_Kind :: enum u8 {
+	Unknown,
+	Animation,
+	Skeleton,
+	Behavior_Graph,
+	Physics,
+	Cloth,
+	Generic_Packfile,
+}
+
+HKX_Behavior_Graph :: struct {
+	name:           string,
+	events:         []string,
+	variables:      []string,
+	clips:          []string,
+	states:         []string,
+	object_count:   int,
+	bytes_parsed:   int,
+}
+
+HKX_Physics_Shape_Kind :: enum u8 {
+	Unknown,
+	Sphere,
+	Capsule,
+	Box,
+	Convex_Polytope,
+	Compressed_Mesh,
+	Compound,
+}
+
+HKX_Physics_Body :: struct {
+	name:          string,
+	shape_kind:    HKX_Physics_Shape_Kind,
+	position:      [3]f32,
+	rotation:      quaternion128,
+	mass:          f32,
+	motion_key:    u32,
+}
+
+HKX_Physics_Data :: struct {
+	bodies:        []HKX_Physics_Body,
+	shape_count:   int,
+	object_count:  int,
+	bytes_parsed:  int,
+}
+
+HKX_Packfile_Summary :: struct {
+	kind:          HKX_Kind,
+	file_version:  i32,
+	num_sections:  i32,
+	class_count:   int,
+	object_count:  int,
+	local_fixups:  int,
+	global_fixups: int,
+	bytes_parsed:  int,
+}
+
+hkx_behavior_graph_destroy :: proc(bg: ^HKX_Behavior_Graph, allocator := context.allocator) {
+	delete(bg.name, allocator)
+	for s in bg.events {delete(s, allocator)}
+	delete(bg.events, allocator)
+	for s in bg.variables {delete(s, allocator)}
+	delete(bg.variables, allocator)
+	for s in bg.clips {delete(s, allocator)}
+	delete(bg.clips, allocator)
+	for s in bg.states {delete(s, allocator)}
+	delete(bg.states, allocator)
+	bg^ = {}
+}
+
+hkx_physics_destroy :: proc(ph: ^HKX_Physics_Data, allocator := context.allocator) {
+	for &b in ph.bodies {delete(b.name, allocator)}
+	delete(ph.bodies, allocator)
+	ph^ = {}
+}
+
 HKX_Bone :: struct {
 	name:      string,
 	parent:    i16,
@@ -107,11 +183,15 @@ HKX_Virtual_Obj :: struct {
 
 @(private="file")
 HKX_Packfile :: struct {
-	data:       []u8,
-	class_sec:  HKX_Section,
-	data_sec:   HKX_Section,
-	local_map:  map[u32]u32,
-	objs:       [dynamic]HKX_Virtual_Obj,
+	data:          []u8,
+	file_version:  i32,
+	num_sections:  i32,
+	class_sec:     HKX_Section,
+	data_sec:      HKX_Section,
+	local_map:     map[u32]u32,
+	global_fixups: int,
+	class_names:   [dynamic]string,
+	objs:          [dynamic]HKX_Virtual_Obj,
 }
 
 @(private="file")
@@ -168,6 +248,8 @@ hkx_parse_packfile :: proc(data: []u8, allocator := context.temp_allocator) -> (
 	sec_stride := sec_types
 
 	pf.data = data
+	pf.file_version = fver
+	pf.num_sections = i32(num_secs)
 	has_cls, has_dat := false, false
 	for i in 0 ..< num_secs {
 		o := sec_start + i * sec_stride
@@ -201,6 +283,33 @@ hkx_parse_packfile :: proc(data: []u8, allocator := context.temp_allocator) -> (
 		p += 8
 		if src != 0xFFFFFFFF {
 			pf.local_map[src] = dst
+		}
+	}
+
+	// Parse global fixups count (12 bytes per entry)
+	gp := da + pf.data_sec.glob_off
+	end_glob := min(da + pf.data_sec.virt_off, len(data))
+	for gp + 12 <= end_glob {
+		src := hkx_get_u32(data, gp)
+		if src == 0xFFFFFFFF {break}
+		pf.global_fixups += 1
+		gp += 12
+	}
+
+	// Parse __classnames__ table
+	pf.class_names = make([dynamic]string, 0, 64, allocator)
+	cp := ca
+	end_cls := min(ca + pf.class_sec.loc_off, len(data))
+	for cp + 6 < end_cls {
+		sig := hkx_get_u32(data, cp)
+		if sig == 0xFFFFFFFF {break}
+		cp += 5 // u32 signature + u8 0x09 separator
+		cn := hkx_cstr(data, cp)
+		if len(cn) > 0 {
+			append(&pf.class_names, cn)
+			cp += len(cn) + 1
+		} else {
+			break
 		}
 	}
 
@@ -728,4 +837,203 @@ hkx_sample_animation :: proc(
 			out_scale[bone_idx] = eval_vec3_track(&tr.scale, u, skel.bones[bone_idx].ref_scale)
 		}
 	}
+}
+
+// Inspects any Havok Packfile v11 (.hkx or embedded NIF bhkPhysicsSystem) and classifies its contents.
+hkx_probe_packfile :: proc(data: []u8) -> (sum: HKX_Packfile_Summary, ok: bool) {
+	pf := hkx_parse_packfile(data, context.temp_allocator) or_return
+	sum.file_version = pf.file_version
+	sum.num_sections = pf.num_sections
+	sum.class_count = len(pf.class_names)
+	sum.object_count = len(pf.objs)
+	sum.local_fixups = len(pf.local_map)
+	sum.global_fixups = pf.global_fixups
+	sum.bytes_parsed = len(data)
+	sum.kind = .Generic_Packfile
+
+	has_anim, has_skel, has_bg, has_phys, has_cloth := false, false, false, false, false
+	for obj in pf.objs {
+		switch obj.class_name {
+		case "hkaSplineCompressedAnimation", "hkaInterleavedUncompressedAnimation":
+			has_anim = true
+		case "hkaSkeleton":
+			has_skel = true
+		case "hkbBehaviorGraph", "hkbBehaviorGraphData", "hkbStateMachine", "hkbClipGenerator":
+			has_bg = true
+		case "hknpPhysicsSystemData", "hkpPhysicsData", "hknpBodyCinfo", "hkpRigidBody":
+			has_phys = true
+		case "hclClothData", "hclClothContainer":
+			has_cloth = true
+		}
+	}
+	if has_bg {
+		sum.kind = .Behavior_Graph
+	} else if has_anim {
+		sum.kind = .Animation
+	} else if has_phys {
+		sum.kind = .Physics
+	} else if has_cloth {
+		sum.kind = .Cloth
+	} else if has_skel {
+		sum.kind = .Skeleton
+	}
+	return sum, true
+}
+
+// Helper to read an hkArray<hkStringPtr> at (obj_off + field_off) inside __data__.
+@(private="file")
+hkx_read_string_array :: proc(
+	pf: ^HKX_Packfile,
+	obj_off: u32,
+	field_off: u32,
+	allocator := context.allocator,
+) -> []string {
+	da := pf.data_sec.abs_off
+	arr_ptr, ok_p := pf.local_map[obj_off + field_off]
+	if !ok_p {return nil}
+	cnt := int(hkx_get_u32(pf.data, da + int(obj_off + field_off) + 8))
+	if cnt <= 0 || cnt > 4096 {return nil}
+	out := make([]string, cnt, allocator)
+	for i in 0 ..< cnt {
+		if str_off, sok := pf.local_map[arr_ptr + u32(i * 8)]; sok {
+			out[i] = strings.clone(hkx_cstr(pf.data, da + int(str_off)), allocator)
+		}
+	}
+	return out
+}
+
+// Parses a Fallout 4 Havok Behavior Graph (.hkx) extracting events, variables, states, and clip names.
+hkx_parse_behavior_graph :: proc(data: []u8, allocator := context.allocator) -> (bg: HKX_Behavior_Graph, ok: bool) {
+	pf := hkx_parse_packfile(data, context.temp_allocator) or_return
+	da := pf.data_sec.abs_off
+
+	clips := make([dynamic]string, 0, 32, allocator)
+	states := make([dynamic]string, 0, 32, allocator)
+	found_bg := false
+
+	for obj in pf.objs {
+		switch obj.class_name {
+		case "hkbBehaviorGraph":
+			found_bg = true
+			if bg.name == "" {
+				if noff, nok := pf.local_map[obj.data_off + 0x18]; nok {
+					bg.name = strings.clone(hkx_cstr(data, da + int(noff)), allocator)
+				}
+			}
+		case "hkbBehaviorGraphStringData":
+			found_bg = true
+			if len(bg.events) == 0 {
+				bg.events = hkx_read_string_array(&pf, obj.data_off, 0x10, allocator)
+			}
+			if len(bg.variables) == 0 {
+				bg.variables = hkx_read_string_array(&pf, obj.data_off, 0x30, allocator)
+			}
+		case "hkbClipGenerator":
+			found_bg = true
+			// animationName string pointer is at +0x48 in hk_2014.1.0-r1 64-bit
+			if noff, nok := pf.local_map[obj.data_off + 0x48]; nok {
+				s := hkx_cstr(data, da + int(noff))
+				if len(s) > 0 {append(&clips, strings.clone(s, allocator))}
+			} else if noff2, nok2 := pf.local_map[obj.data_off + 0x18]; nok2 {
+				s := hkx_cstr(data, da + int(noff2))
+				if len(s) > 0 {append(&clips, strings.clone(s, allocator))}
+			}
+		case "hkbStateMachine::StateInfo", "hkbStateMachine":
+			found_bg = true
+			if noff, nok := pf.local_map[obj.data_off + 0x18]; nok {
+				s := hkx_cstr(data, da + int(noff))
+				if len(s) > 0 {append(&states, strings.clone(s, allocator))}
+			}
+		}
+	}
+
+	if !found_bg {
+		delete(clips)
+		delete(states)
+		return {}, false
+	}
+	bg.clips = clips[:]
+	bg.states = states[:]
+	bg.object_count = len(pf.objs)
+	bg.bytes_parsed = len(data)
+	return bg, true
+}
+
+// Parses Havok Physics data (hknpPhysicsSystemData / hkpPhysicsData) from a standalone .hkx or NIF bhkPhysicsSystem blob.
+hkx_parse_physics :: proc(data: []u8, allocator := context.allocator) -> (ph: HKX_Physics_Data, ok: bool) {
+	pf := hkx_parse_packfile(data, context.temp_allocator) or_return
+	da := pf.data_sec.abs_off
+
+	bodies := make([dynamic]HKX_Physics_Body, 0, 16, allocator)
+	shape_count := 0
+	found_phys := false
+
+	for obj in pf.objs {
+		cname := obj.class_name
+		if cname == "hknpPhysicsSystemData" || cname == "hkpPhysicsData" {
+			found_phys = true
+			if cname == "hknpPhysicsSystemData" {
+				// bodyCinfos hkArray at +0x40 in hk_2014.1.0-r1 (stride 0x60 = 96 bytes)
+				if arr_off, aok := pf.local_map[obj.data_off + 0x40]; aok {
+					cnt := int(hkx_get_u32(data, da + int(obj.data_off) + 0x48))
+					if cnt > 0 && cnt <= 2048 {
+						for i in 0 ..< cnt {
+							bo := da + int(arr_off) + i * 96
+							if bo + 96 > len(data) {break}
+							px := hkx_get_f32(data, bo + 0x30)
+							py := hkx_get_f32(data, bo + 0x34)
+							pz := hkx_get_f32(data, bo + 0x38)
+							qx := hkx_get_f32(data, bo + 0x40)
+							qy := hkx_get_f32(data, bo + 0x44)
+							qz := hkx_get_f32(data, bo + 0x48)
+							qw := hkx_get_f32(data, bo + 0x4C)
+							q := quaternion(x = qx, y = qy, z = qz, w = qw)
+							if l := abs(q); l > 1e-6 {q = linalg.normalize(q)} else {q = 1}
+							bname := ""
+							if noff, nok := pf.local_map[arr_off + u32(i * 96) + 0x50]; nok {
+								bname = hkx_cstr(data, da + int(noff))
+							}
+							append(&bodies, HKX_Physics_Body{
+								name     = strings.clone(bname, allocator),
+								position = {px, py, pz},
+								rotation = q,
+							})
+						}
+					}
+				}
+			}
+		} else if strings.has_prefix(cname, "hknp") && strings.has_suffix(cname, "Shape") {
+			found_phys = true
+			shape_count += 1
+			skind := HKX_Physics_Shape_Kind.Unknown
+			if strings.contains(cname, "Sphere") {skind = .Sphere}
+			else if strings.contains(cname, "Capsule") {skind = .Capsule}
+			else if strings.contains(cname, "Box") {skind = .Box}
+			else if strings.contains(cname, "ConvexPolytope") {skind = .Convex_Polytope}
+			else if strings.contains(cname, "CompressedMesh") {skind = .Compressed_Mesh}
+			else if strings.contains(cname, "Compound") {skind = .Compound}
+			if len(bodies) == 0 {
+				append(&bodies, HKX_Physics_Body{
+					name       = strings.clone(cname, allocator),
+					shape_kind = skind,
+					rotation   = 1,
+				})
+			} else if bodies[len(bodies)-1].shape_kind == .Unknown {
+				bodies[len(bodies)-1].shape_kind = skind
+			}
+		} else if strings.has_prefix(cname, "hkp") && (strings.has_suffix(cname, "Shape") || cname == "hkpRigidBody") {
+			found_phys = true
+			if strings.has_suffix(cname, "Shape") {shape_count += 1}
+		}
+	}
+
+	if !found_phys {
+		delete(bodies)
+		return {}, false
+	}
+	ph.bodies = bodies[:]
+	ph.shape_count = shape_count
+	ph.object_count = len(pf.objs)
+	ph.bytes_parsed = len(data)
+	return ph, true
 }

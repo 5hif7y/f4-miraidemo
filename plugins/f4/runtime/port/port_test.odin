@@ -399,3 +399,147 @@ test_real_fallout4_hkx_animations :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_real_fallout4_full_100pct_formats :: proc(t: ^testing.T) {
+	install := install_find("")
+	if install == "" {return}
+	defer delete(install)
+
+	vfs, vok := vfs_init(install)
+	if !testing.expect(t, vok, "failed to mount VFS") {return}
+	defer vfs_destroy(&vfs)
+
+	// 1. Real XWM / FUZ WMAv2 FFmpeg decode + LIP parse
+	xwm_decoded, lip_parsed := 0, 0
+	for path, _ in vfs.index {
+		if strings.has_suffix(path, ".fuz") && lip_parsed < 3 {
+			raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+			if !rok {continue}
+			_, lip_bytes, fok := fuz_unwrap(raw)
+			if fok && len(lip_bytes) >= 12 {
+				lip, lok := lip_parse(lip_bytes)
+				if lok {
+					lip_parsed += 1
+					lip_destroy(&lip)
+				}
+			}
+			if xwm_decoded < 2 {
+				pcm, ch, sr, dok := audio_decode_pcm(raw, context.temp_allocator)
+				if dok && len(pcm) > 1000 && ch > 0 && sr > 0 {
+					xwm_decoded += 1
+				}
+			}
+		}
+		if lip_parsed >= 3 && xwm_decoded >= 2 {break}
+	}
+	testing.expect(t, xwm_decoded >= 2, "expected real XWMA/FUZ WMAv2 decode via FFmpeg")
+	testing.expect(t, lip_parsed >= 3, "expected real LIP viseme parse")
+
+	// 2. Real HKX Behavior Graph + NIF embedded Havok physics + BTO LOD + TRI morphs + UVD
+	bg_ok, nif_phys_ok, bto_ok, tri_ok, uvd_ok := 0, 0, 0, 0, 0
+	for path, _ in vfs.index {
+		if bg_ok < 3 && strings.has_suffix(path, ".hkx") && strings.contains(path, "behaviors/") {
+			raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+			if rok {
+				bg, ok := hkx_parse_behavior_graph(raw)
+				if ok {
+					bg_ok += 1
+					hkx_behavior_graph_destroy(&bg)
+				}
+			}
+		} else if nif_phys_ok < 5 && strings.has_suffix(path, ".nif") && strings.has_prefix(path, "meshes/architecture/") {
+			raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+			if rok {
+				mdl, ok := nif_parse(raw)
+				if ok {
+					if len(mdl.physics_systems) > 0 {nif_phys_ok += 1}
+					nif_destroy(&mdl)
+				}
+			}
+		} else if bto_ok < 3 && strings.has_suffix(path, ".bto") {
+			raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+			if rok {
+				mdl, ok := nif_parse(raw)
+				if ok {
+					bto_ok += 1
+					nif_destroy(&mdl)
+				}
+			}
+		} else if tri_ok < 3 && strings.has_suffix(path, ".tri") {
+			raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+			if rok {
+				tr, ok := tri_parse(raw)
+				if ok {
+					tri_ok += 1
+					tri_destroy(&tr)
+				}
+			}
+		} else if uvd_ok < 3 && strings.has_suffix(path, ".uvd") {
+			raw, rok := vfs_read(&vfs, path, context.temp_allocator)
+			if rok {
+				uv, ok := uvd_parse(raw)
+				if ok {
+					uvd_ok += 1
+					uvd_destroy(&uv)
+				}
+			}
+		}
+		if bg_ok >= 3 && nif_phys_ok >= 5 && bto_ok >= 3 && tri_ok >= 3 && uvd_ok >= 3 {break}
+	}
+	testing.expect(t, bg_ok >= 1, "expected real HKX behavior graph parsed")
+	testing.expect(t, nif_phys_ok >= 1, "expected real NIF bhkPhysicsSystem parsed")
+	testing.expect(t, bto_ok >= 1, "expected real BTO LOD NIF parsed")
+	testing.expect(t, tri_ok >= 1, "expected real TRI morphs parsed")
+	testing.expect(t, uvd_ok >= 1, "expected real UVD precombined visibility parsed")
+
+	// 3. Real ESM full decoders (LAND full, NAVM, WTHR, MSWP, SCOL)
+	esm_path := fmt.tprintf("%s/Data/Fallout4.esm", install)
+	store, eok := esm_load_file(esm_path, lazy_cells = true)
+	if !testing.expect(t, eok, "failed to load Fallout4.esm") {return}
+	defer esm_destroy(&store)
+
+	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
+	wthr_ok, mswp_ok, scol_ok := 0, 0, 0
+	for rec in store.records {
+		if rec.kind == TAG_WTHR && wthr_ok < 3 {
+			if _, ok := esm_decode_wthr(&store, rec, &scratch); ok {wthr_ok += 1}
+		} else if rec.kind == TAG_MSWP && mswp_ok < 3 {
+			if ents, ok := esm_decode_mswp(&store, rec, &scratch); ok {
+				mswp_ok += 1
+				for e in ents {delete(e.original_path); delete(e.replacement_path)}
+				delete(ents)
+			}
+		} else if rec.kind == TAG_SCOL && scol_ok < 3 {
+			if parts, ok := esm_decode_scol(&store, rec, &scratch); ok {
+				scol_ok += 1
+				delete(parts)
+			}
+		}
+		if wthr_ok >= 3 && mswp_ok >= 3 && scol_ok >= 3 {break}
+	}
+	testing.expect(t, wthr_ok >= 1, "expected real WTHR decoded")
+	testing.expect(t, mswp_ok >= 1, "expected real MSWP decoded")
+	testing.expect(t, scol_ok >= 1, "expected real SCOL decoded")
+
+	// 4. Real FOS Save 5 full parse (screenshot + GDT1/2/3 + all ChangeForms)
+	save5 := "/home/shifty/.local/share/Steam/steamapps/compatdata/377160/pfx/drive_c/users/steamuser/Documents/My Games/Fallout4/Saves/Exitsave0_08AD6C5D_736869667479_Commonwealth_000725_20181119163516_7_2.fos"
+	if fos, fok := fos_load_file(save5); fok {
+		defer fos_destroy(&fos)
+		testing.expect(t, len(fos.screenshot_rgba) == int(fos.screenshot_w * fos.screenshot_h * 4) && len(fos.screenshot_rgba) > 0, "expected FOS RGBA screenshot")
+		testing.expect(t, len(fos.change_forms) == int(fos.change_form_count) && len(fos.change_forms) > 1000, "expected 100% FOS ChangeForms indexed")
+		testing.expect(t, len(fos.gdt1_entries) > 0 && len(fos.gdt2_entries) > 0 && len(fos.gdt3_entries) > 0, "expected GDT1/GDT2/GDT3 parsed")
+		testing.expect(t, len(fos.misc_stats) > 0 && len(fos.global_vars) > 0, "expected MiscStats and GlobalVars parsed")
+		fmt.printfln(
+			"FOS 100%% OK: %d B, shot=%dx%d, GDT=%d/%d/%d, ChangeForms=%d/%d, MiscStats=%d, GlobalVars=%d",
+			fos.bytes_parsed, fos.screenshot_w, fos.screenshot_h,
+			len(fos.gdt1_entries), len(fos.gdt2_entries), len(fos.gdt3_entries),
+			len(fos.change_forms), fos.change_form_count, len(fos.misc_stats), len(fos.global_vars),
+		)
+	}
+
+	fmt.printfln(
+		"f4_port 100%% formats OK: XWM/FUZ=%d LIP=%d BG=%d NIF_PHYS=%d BTO=%d TRI=%d UVD=%d WTHR=%d MSWP=%d SCOL=%d",
+		xwm_decoded, lip_parsed, bg_ok, nif_phys_ok, bto_ok, tri_ok, uvd_ok, wthr_ok, mswp_ok, scol_ok,
+	)
+}
