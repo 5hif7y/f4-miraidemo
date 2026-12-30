@@ -22,8 +22,12 @@ FOS_Save :: struct {
 	cell_grid_x:       i32,
 	cell_grid_y:       i32,
 	player_pos:        [3]f32,
+	player_rot:        [3]f32,
+	game_hour:         f32,
 	change_form_count: u32,
 	has_player_loc:    bool,
+	has_player_rot:    bool,
+	has_game_hour:     bool,
 	allocator:         runtime.Allocator,
 }
 
@@ -140,7 +144,7 @@ fos_parse :: proc(data: []u8, allocator := context.allocator) -> (save: FOS_Save
 	_ = fos_rd_u32(data, &pos) or_return // unknownTable3Offset
 	gdt1_off := fos_rd_u32(data, &pos) or_return
 	_ = fos_rd_u32(data, &pos) or_return // gdt2_off
-	_ = fos_rd_u32(data, &pos) or_return // change_forms_off
+	change_forms_off := fos_rd_u32(data, &pos) or_return
 	_ = fos_rd_u32(data, &pos) or_return // gdt3_off
 	gdt1_cnt := fos_rd_u32(data, &pos) or_return
 	_ = fos_rd_u32(data, &pos) or_return // gdt2_cnt
@@ -161,7 +165,7 @@ fos_parse :: proc(data: []u8, allocator := context.allocator) -> (save: FOS_Save
 		}
 	}
 
-	// Scan GlobalDataTable1 for Type 1 (Player Location)
+	// Scan GlobalDataTable1 for Type 1 (Player Location) and Type 3 (Global Variables -> GameHour 0x38)
 	if gdt1_off > 0 && int(gdt1_off) < len(data) && gdt1_cnt <= 256 {
 		gp := int(gdt1_off)
 		for _ in 0..<int(gdt1_cnt) {
@@ -185,9 +189,92 @@ fos_parse :: proc(data: []u8, allocator := context.allocator) -> (save: FOS_Save
 				save.cell_grid_y = cy
 				save.player_pos = {px, py, pz}
 				save.has_player_loc = true
-				break
+			} else if gtype == 3 && glen >= 4 {
+				vp := gp
+				vend := gp + int(glen)
+				b0 := data[vp]
+				gcnt := u32(0)
+				if (b0 & 3) == 0 {
+					gcnt = u32(b0 >> 2)
+					vp += 1
+				} else if (b0 & 3) == 1 && vp + 2 <= vend {
+					v16, _ := fos_rd_u16(data, &vp)
+					gcnt = u32(v16 >> 2)
+				} else if vp + 4 <= vend {
+					v32, _ := fos_rd_u32(data, &vp)
+					gcnt = v32 >> 2
+				}
+				for _ in 0..<int(gcnt) {
+					if vp + 7 > vend {break}
+					rid := fos_decode_ref_id(data[vp], data[vp+1], data[vp+2], form_id_array)
+					vp += 3
+					val, _ := fos_rd_f32(data, &vp)
+					if rid == 0x0000_0038 { // GameHour
+						save.game_hour = val
+						save.has_game_hour = true
+						break
+					}
+				}
 			}
 			gp += int(glen)
+		}
+	}
+
+	// Scan ChangeForms for Player ACHR (FormID 0x00000014) to extract exact saved rotation
+	if change_forms_off > 0 && int(change_forms_off) < len(data) && save.change_form_count <= 2_000_000 {
+		cp := int(change_forms_off)
+		for _ in 0..<int(save.change_form_count) {
+			if cp + 9 > len(data) {break}
+			rid := fos_decode_ref_id(data[cp], data[cp+1], data[cp+2], form_id_array)
+			cp += 3
+			cflags, ok_cf := fos_rd_u32(data, &cp)
+			if !ok_cf || cp + 2 > len(data) {break}
+			ctype := data[cp]; cp += 1
+			cp += 1 // version
+			sz_type := (ctype >> 6) & 3
+			l1, l2: u32
+			switch sz_type {
+			case 0:
+				if cp + 2 > len(data) {break}
+				l1, l2 = u32(data[cp]), u32(data[cp+1])
+				cp += 2
+			case 1:
+				a, ok_a := fos_rd_u16(data, &cp)
+				b, ok_b := fos_rd_u16(data, &cp)
+				if !ok_a || !ok_b {break}
+				l1, l2 = u32(a), u32(b)
+			case:
+				a, ok_a := fos_rd_u32(data, &cp)
+				b, ok_b := fos_rd_u32(data, &cp)
+				if !ok_a || !ok_b {break}
+				l1, l2 = a, b
+			}
+			if u64(cp) + u64(l1) > u64(len(data)) {break}
+			payload := data[cp : cp + int(l1)]
+			cp += int(l1)
+
+			if rid == 0x0000_0014 {
+				if (cflags & 0x02) != 0 { // CHANGE_REFR_MOVE
+					unpacked := payload
+					if l2 > 0 && l2 <= 16 * 1024 * 1024 {
+						buf := make([]u8, int(l2), context.temp_allocator)
+						if got, zok := zlib_decompress_into_slice(buf, payload); zok {
+							unpacked = buf[:got]
+						} else {
+							unpacked = nil
+						}
+					}
+					if len(unpacked) >= 27 {
+						rp := 15 // 3B cell RefID + 12B pos
+						rx, _ := fos_rd_f32(unpacked, &rp)
+						ry, _ := fos_rd_f32(unpacked, &rp)
+						rz, _ := fos_rd_f32(unpacked, &rp)
+						save.player_rot = {rx, ry, rz}
+						save.has_player_rot = true
+					}
+				}
+				break
+			}
 		}
 	}
 

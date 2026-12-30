@@ -28,6 +28,10 @@ TAG_ACTI :: FourCC{'A', 'C', 'T', 'I'}
 TAG_MISC :: FourCC{'M', 'I', 'S', 'C'}
 TAG_ALCH :: FourCC{'A', 'L', 'C', 'H'}
 TAG_KYWD :: FourCC{'K', 'Y', 'W', 'D'}
+TAG_LIGH :: FourCC{'L', 'I', 'G', 'H'}
+TAG_MSTT :: FourCC{'M', 'S', 'T', 'T'}
+TAG_FURN :: FourCC{'F', 'U', 'R', 'N'}
+TAG_TREE :: FourCC{'T', 'R', 'E', 'E'}
 TAG_VMAD :: FourCC{'V', 'M', 'A', 'D'}
 TAG_EDID :: FourCC{'E', 'D', 'I', 'D'}
 TAG_FULL :: FourCC{'F', 'U', 'L', 'L'}
@@ -52,6 +56,9 @@ Form_Record :: struct {
 	full_id:      u32,    // localized string ID (or 0)
 	full_text:    string, // inline FULL text if non-localized
 	model_path:   string, // MODL subrecord if present
+	light_radius: f32,    // LIGH DATA radius (FO4 units)
+	light_color:  [3]f32, // LIGH DATA RGB [0..1]
+	light_fade:   f32,    // LIGH DATA fade intensity multiplier
 	file_offset:  u64,    // offset of record payload inside raw ESM buffer
 	data_size:    u32,    // raw payload size in ESM buffer
 }
@@ -308,7 +315,11 @@ parse_group_range :: proc(
 			tag == TAG_ACTI ||
 			tag == TAG_MISC ||
 			tag == TAG_ALCH ||
-			tag == TAG_KYWD
+			tag == TAG_KYWD ||
+			tag == TAG_LIGH ||
+			tag == TAG_MSTT ||
+			tag == TAG_FURN ||
+			tag == TAG_TREE
 
 		if need_scan {
 			payload, pok := esm_record_payload(store, rec, scratch)
@@ -349,6 +360,10 @@ parse_group_range :: proc(
 						} else if tag == TAG_CELL && len(sdata) >= 2 {
 							v, _ := endian.get_u16(sdata[0:2], .Little)
 							cell_flags = v
+						} else if tag == TAG_LIGH && len(sdata) >= 12 {
+							rec.light_radius = f32(get_u32le(sdata, 4))
+							rec.light_color = {f32(sdata[8]) / 255.0, f32(sdata[9]) / 255.0, f32(sdata[10]) / 255.0}
+							rec.light_fade = len(sdata) >= 48 ? get_f32le(sdata, 44) : 1.0
 						}
 					case TAG_XCLC:
 						if tag == TAG_CELL && len(sdata) >= 8 {

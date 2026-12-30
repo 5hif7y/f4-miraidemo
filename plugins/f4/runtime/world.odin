@@ -22,10 +22,16 @@ FO4_CELL_UNITS :: f32(4096.0)
 FO4_LAND_STEP_UNITS :: f32(128.0) // 4096 / 32
 
 MAX_NEW_MESHES_PER_TICK :: 1
-MAX_SPAWN_REFS_PER_TICK :: 32
+BURST_NEW_MESHES_PER_TICK :: 6
+BURST_REF_THRESHOLD :: 260
+MAX_SPAWN_REFS_PER_TICK :: 48
 MAX_LANDS_PER_TICK :: 1
-MAX_MESH_COLLIDERS :: 128
+MAX_MESH_COLLIDERS :: 256
+MAX_POINT_LIGHTS :: 24
+SHADOW_CAST_DIST_SQ :: f32(45.0 * 45.0)
+LIGHT_SPAWN_DIST_SQ :: f32(55.0 * 55.0)
 STREAM_TIME_BUDGET :: 2 * ctime.Millisecond
+BURST_TIME_BUDGET :: 8 * ctime.Millisecond
 TEXTURE_MAX_DIM :: 512
 
 @(private="file")
@@ -192,10 +198,11 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 				if m.alpha_test_ref > 0 {alpha_ref = m.alpha_test_ref}
 				two_sided = two_sided || m.two_sided
 				info.base_color = m.base_color
-				info.roughness = clamp(1.0 - m.smoothness, 0.08, 0.98)
+				info.roughness = clamp(1.0 - m.smoothness, 0.25, 0.96)
 				if m.alpha > 0 && m.alpha < 1 {info.opacity = m.alpha}
 				if m.emissive && m.emissive_mult > 0 {
-					info.emission = m.emissive_color * m.emissive_mult
+					// Mirai emission is in physical nits; scale FO4 emissive_mult so lamps visibly glow at dusk
+					info.emission = m.emissive_color * clamp(m.emissive_mult * 45.0, 15.0, 220.0)
 				}
 			}
 		}
@@ -203,8 +210,9 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 
 	if tid := get_or_load_texture(cache, assets, diff_path, true); tid != {} {
 		info.maps.base_color.texture = tid
-	} else if info.base_color == {0, 0, 0} {
-		info.base_color = {0.42, 0.41, 0.40}
+	} else {
+		// Avoid blinding white untextured surfaces when a diffuse map is absent.
+		info.base_color = {0.26, 0.25, 0.24}
 	}
 	if nid := get_or_load_texture(cache, assets, nrm_path, false); nid != {} {
 		info.maps.normal.texture = nid
@@ -433,14 +441,27 @@ select_initial_world :: proc(
 	target_cell: port.Cell_Info
 	found := false
 	if cache.has_fos && cache.fos.has_player_loc {
-		// Locate exact exterior cell matching the imported .fos savegame
+		// Derive exact exterior cell grid from saved player_pos (handles cell-boundary saves accurately)
+		px_gx := i32(math.floor(cache.fos.player_pos.x / FO4_CELL_UNITS))
+		py_gy := i32(math.floor(cache.fos.player_pos.y / FO4_CELL_UNITS))
 		for c in cache.esm.cells {
 			if c.is_interior {continue}
 			if (cache.fos.worldspace_id == 0 || c.world_id == cache.fos.worldspace_id) &&
-				c.grid_x == cache.fos.cell_grid_x && c.grid_y == cache.fos.cell_grid_y {
+				c.grid_x == px_gx && c.grid_y == py_gy {
 				target_cell = c
 				found = true
 				break
+			}
+		}
+		if !found {
+			for c in cache.esm.cells {
+				if c.is_interior {continue}
+				if (cache.fos.worldspace_id == 0 || c.world_id == cache.fos.worldspace_id) &&
+					c.grid_x == cache.fos.cell_grid_x && c.grid_y == cache.fos.cell_grid_y {
+					target_cell = c
+					found = true
+					break
+				}
 			}
 		}
 	}
@@ -482,8 +503,17 @@ select_initial_world :: proc(
 			(f32(target_cell.grid_y) + 0.5) * FO4_CELL_UNITS,
 			0,
 		}
+		// Also include the worldspace persistent cell (first exterior cell of the worldspace)
+		// so persistent doors, structures, and landmarks near the player spawn.
+		added_persistent := false
 		for c in cache.esm.cells {
 			if c.is_interior || c.world_id != cache.world_id {continue}
+			if !added_persistent {
+				added_persistent = true
+				if abs(c.grid_x - cache.center_gx) > radius || abs(c.grid_y - cache.center_gy) > radius {
+					append(&cache.active_cells, c.form_id)
+				}
+			}
 			if abs(c.grid_x - cache.center_gx) <= radius && abs(c.grid_y - cache.center_gy) <= radius {
 				append(&cache.active_cells, c.form_id)
 			}
@@ -533,11 +563,14 @@ select_initial_world :: proc(
 			continue
 		}
 		base_rec, bok := port.esm_find_by_id(&cache.esm, r.base_id)
-		if !bok || base_rec.model_path == "" {continue}
+		if !bok || (base_rec.model_path == "" && base_rec.kind != port.TAG_LIGH) {continue}
 		dx := r.pos.x - cache.origin_fo4.x
 		dy := r.pos.y - cache.origin_fo4.y
 		dz := r.pos.z - cache.origin_fo4.z
-		append(&ref_dists, Ref_Dist{idx = u32(ri), d2 = dx*dx + dy*dy + dz*dz})
+		d2 := dx*dx + dy*dy + dz*dz
+		// Skip distant persistent-cell refs outside the 3x3 exterior streaming radius (~6500 FO4 units ≈ 93 m)
+		if d2 > 7500.0 * 7500.0 {continue}
+		append(&ref_dists, Ref_Dist{idx = u32(ri), d2 = d2})
 	}
 	// Sort descending by distance so backward scan in f4_world_tick spawns closest refs first
 	slice.sort_by(ref_dists[:], proc(a, b: Ref_Dist) -> bool {return a.d2 > b.d2})
@@ -547,30 +580,104 @@ select_initial_world :: proc(
 
 @(private="file")
 ensure_default_scene_rig :: proc(
+	cache: ^F4_Cache,
 	commands: core.Commands,
 	cameras: ^core.Table(render.Camera, .Read),
 	suns: ^core.Table(render.Sun, .Read),
 ) {
-	if suns == nil || core.count(suns) == 0 {
-		e := core.commands_create(commands)
-		core.commands_add(commands, e, core.Transient{})
-		// Angled afternoon sun shining down toward -Z
-		q := linalg.quaternion_angle_axis_f32(0.6, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(-0.75, {1, 0, 0})
-		rot: mm.Quat
-		rot.x, rot.y, rot.z, rot.w = q.x, q.y, q.z, q.w
-		core.commands_add(commands, e, core.Transform{
-			position = {0, 50, 0},
-			rotation = rot,
-			scale    = {1, 1, 1},
-		})
-		core.commands_add(commands, e, render.SUN_DEFAULT)
+	// Always configure Sun, Sky, and View_Volume from GameHour (overriding any scene-default noon sun).
+	hour := f32(14.0)
+	if cache.has_fos && cache.fos.has_game_hour {
+		hour = math.mod(cache.fos.game_hour, 24.0)
+		if hour < 0 {hour += 24.0}
 	}
+
+	// Map GameHour (0..24) to physical sun elevation, color, illuminance, and twilight sky.
+	sun_pitch := f32(-0.75)
+	sun_yaw := f32(0.6)
+	sun_cfg := render.SUN_DEFAULT
+	sky_cfg := render.SKY_DEFAULT
+	view_vol := render.VIEW_VOLUME_DEFAULT
+	view_vol.display = .AgX
+	view_vol.exposure.mode = .Auto
+	view_vol.exposure.compensation = -0.35
+	view_vol.exposure.min_ev100 = -2.0
+	view_vol.exposure.max_ev100 = 14.0
+	view_vol.exposure.adaptation = 2.5
+
+	if hour >= 18.5 && hour <= 21.5 {
+		// Dusk / twilight (e.g. Save 5 at 20.34h: moody dark-blue twilight + warm pink horizon)
+		t := clamp((hour - 18.5) / 3.0, 0.0, 1.0)
+		sun_pitch = math.lerp(f32(-0.12), f32(-0.015), t)
+		sun_yaw = 1.45
+		sun_cfg.color = {0.92, 0.56, 0.52}
+		sun_cfg.illuminance = math.lerp(f32(12000.0), f32(2400.0), t)
+		sun_cfg.indirect = 0.55
+		sky_cfg.atmosphere = true
+		sky_cfg.use_background = false
+		sky_cfg.tint = {0.55, 0.45, 0.72}
+		sky_cfg.background = {18, 16, 30}
+		// Floor min_ev100 so auto-exposure preserves moody dusk contrast instead of lifting shadows to daylight grey
+		view_vol.exposure.min_ev100 = 2.8
+		view_vol.exposure.compensation = -1.15
+	} else if hour > 21.5 || hour < 5.0 {
+		// Night (cool moonlight)
+		sun_pitch = -0.45
+		sun_yaw = 0.9
+		sun_cfg.color = {0.55, 0.68, 1.0}
+		sun_cfg.illuminance = 450.0
+		sun_cfg.disc = false
+		sky_cfg.atmosphere = true
+		sky_cfg.tint = {0.16, 0.22, 0.38}
+		sky_cfg.background = {6, 9, 18}
+	} else if hour < 7.5 {
+		// Dawn
+		t := clamp((hour - 5.0) / 2.5, 0.0, 1.0)
+		sun_pitch = math.lerp(f32(-0.04), f32(-0.28), t)
+		sun_yaw = -1.4
+		sun_cfg.color = {1.0, 0.72, 0.52}
+		sun_cfg.illuminance = math.lerp(f32(2500.0), f32(32000.0), t)
+		sky_cfg.atmosphere = true
+		sky_cfg.tint = {0.75, 0.68, 0.82}
+	} else {
+		// Daylight
+		sun_cfg.illuminance = 55000.0
+	}
+
+	q := linalg.quaternion_angle_axis_f32(sun_yaw, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(sun_pitch, {1, 0, 0})
+	sun_rot: mm.Quat
+	sun_rot.x, sun_rot.y, sun_rot.z, sun_rot.w = q.x, q.y, q.z, q.w
+
+	// Replace any scene-default Sun entity with our GameHour-driven Sun.
+	if suns != nil && core.count(suns) > 0 {
+		sit := core.rows(suns)
+		for se, _ in core.each(&sit) {
+			core.commands_destroy(commands, se)
+		}
+	}
+	e_sun := core.commands_create(commands)
+	core.commands_add(commands, e_sun, core.Transient{})
+	core.commands_add(commands, e_sun, core.Transform{
+		position = {0, 50, 0},
+		rotation = sun_rot,
+		scale    = {1, 1, 1},
+	})
+	core.commands_add(commands, e_sun, sun_cfg)
+
+	e_sky := core.commands_create(commands)
+	core.commands_add(commands, e_sky, core.Transient{})
+	core.commands_add(commands, e_sky, sky_cfg)
+
+	e_vol := core.commands_create(commands)
+	core.commands_add(commands, e_vol, core.Transient{})
+	core.commands_add(commands, e_vol, view_vol)
+
 	if cameras == nil || core.count(cameras) == 0 {
 		e := core.commands_create(commands)
 		core.commands_add(commands, e, core.Transient{})
-		q := linalg.quaternion_angle_axis_f32(0.35, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(-0.18, {1, 0, 0})
+		cq := linalg.quaternion_angle_axis_f32(0.35, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(-0.18, {1, 0, 0})
 		rot: mm.Quat
-		rot.x, rot.y, rot.z, rot.w = q.x, q.y, q.z, q.w
+		rot.x, rot.y, rot.z, rot.w = cq.x, cq.y, cq.z, cq.w
 		core.commands_add(commands, e, core.Transform{
 			position = {0, 6.0, 12.0},
 			rotation = rot,
@@ -597,7 +704,7 @@ f4_world_tick :: proc(
 	if !cache.world_ready {
 		cache.world_ready = true
 		select_initial_world(cache, targets)
-		ensure_default_scene_rig(commands, cameras, suns)
+		ensure_default_scene_rig(cache, commands, cameras, suns)
 		fmt.printfln(
 			"[f4] world ready: %d active cells, %d pending lands, %d pending refs, origin=(%.0f, %.0f, %.0f)",
 			len(cache.active_cells), len(cache.pending_lands), len(cache.pending_refs),
@@ -606,31 +713,68 @@ f4_world_tick :: proc(
 	}
 
 	t0 := ctime.tick_now()
+	burst := cache.refs_spawned < BURST_REF_THRESHOLD
+	budget := burst ? BURST_TIME_BUDGET : STREAM_TIME_BUDGET
 
 	// Stream LAND terrain chunks (with static collision)
 	lands_this_tick := 0
-	for len(cache.pending_lands) > 0 && lands_this_tick < MAX_LANDS_PER_TICK && ctime.tick_since(t0) < STREAM_TIME_BUDGET {
+	for len(cache.pending_lands) > 0 && lands_this_tick < MAX_LANDS_PER_TICK && ctime.tick_since(t0) < budget {
 		li := pop(&cache.pending_lands)
 		build_land_chunk(cache, assets, commands, cache.esm.lands[li])
 		lands_this_tick += 1
 	}
 
-	// Stream static REFR meshes + colliders with per-tick time and mesh budgets.
+	// Stream static REFR meshes, lights + colliders with per-tick time and mesh budgets.
 	// Scan backward without head-of-line blocking so cached meshes keep spawning even if mesh_budget == 0.
-	mesh_budget := MAX_NEW_MESHES_PER_TICK
+	mesh_budget := burst ? BURST_NEW_MESHES_PER_TICK : MAX_NEW_MESHES_PER_TICK
 	spawned_this_tick := 0
 	vscratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
 	vscripts := make([dynamic]string, 0, 2, context.temp_allocator)
 	i := len(cache.pending_refs) - 1
-	for i >= 0 && spawned_this_tick < MAX_SPAWN_REFS_PER_TICK && ctime.tick_since(t0) < STREAM_TIME_BUDGET {
+	for i >= 0 && spawned_this_tick < MAX_SPAWN_REFS_PER_TICK && ctime.tick_since(t0) < budget {
 		ri := cache.pending_refs[i]
 		ref := cache.esm.refs[ri]
 		base_rec, bok := port.esm_find_by_id(&cache.esm, ref.base_id)
-		if !bok || base_rec.model_path == "" {
+		if !bok || (base_rec.model_path == "" && base_rec.kind != port.TAG_LIGH) {
 			unordered_remove(&cache.pending_refs, i)
 			i -= 1
 			continue
 		}
+
+		world_pos := fo4_to_mirai_pos(ref.pos, cache.origin_fo4)
+		dist_sq := linalg.length2(world_pos)
+
+		// Spawn ESM LIGH point lights near the player
+		if base_rec.kind == port.TAG_LIGH {
+			unordered_remove(&cache.pending_refs, i)
+			i -= 1
+			if dist_sq <= LIGHT_SPAWN_DIST_SQ && cache.lights_spawned < MAX_POINT_LIGHTS && base_rec.light_radius > 0 {
+				e := core.commands_create(commands)
+				core.commands_add(commands, e, core.Transient{})
+				core.commands_add(commands, e, core.Transform{
+					position = world_pos,
+					rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
+					scale    = {1, 1, 1},
+				})
+				col := base_rec.light_color
+				if col == {0, 0, 0} {col = {1.0, 0.85, 0.65}}
+				fade := base_rec.light_fade > 0 ? base_rec.light_fade : 1.0
+				core.commands_add(commands, e, render.Point_Light{
+					color      = col,
+					intensity  = clamp(fade * 1400.0, 400.0, 4200.0),
+					range      = clamp(base_rec.light_radius * FO4_TO_METERS * 1.6, 5.0, 26.0),
+					radius     = 0.14,
+					shadows    = false,
+					indirect   = 0.75,
+					scattering = 0.5,
+				})
+				append(&cache.spawned_ents, e)
+				cache.lights_spawned += 1
+				spawned_this_tick += 1
+			}
+			continue
+		}
+
 		mesh_id, ready := get_or_load_nif_mesh(cache, assets, base_rec.model_path, &mesh_budget)
 		if !ready {
 			i -= 1
@@ -644,14 +788,14 @@ f4_world_tick :: proc(
 		e := core.commands_create(commands)
 		core.commands_add(commands, e, core.Transient{})
 		core.commands_add(commands, e, core.Transform{
-			position = fo4_to_mirai_pos(ref.pos, cache.origin_fo4),
+			position = world_pos,
 			rotation = fo4_rot_to_mirai_quat(ref.rot),
 			scale    = {sc, sc, sc},
 		})
 		core.commands_add(commands, e, render.Mesh_Renderer{
 			mesh    = mesh_id,
 			shape   = .None,
-			shadows = true,
+			shadows = dist_sq <= SHADOW_CAST_DIST_SQ,
 		})
 		norm := port.normalize_path(base_rec.model_path, context.temp_allocator)
 		if !strings.has_prefix(norm, "meshes/") {norm = fmt.tprintf("meshes/%s", norm)}

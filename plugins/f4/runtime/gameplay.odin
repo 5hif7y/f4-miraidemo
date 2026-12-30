@@ -192,8 +192,14 @@ spawn_player_if_needed :: proc(
 	cache.player_spawned = true
 
 	spawn_pos := [3]f32{0, 2.5, 8.0}
+	spawn_yaw := f32(0.0)
+	spawn_pitch := f32(-0.05)
 	if cache.has_fos && cache.fos.has_player_loc {
-		spawn_pos = {0, 1.5, 0} // floating origin is centered directly on saved player_pos
+		spawn_pos = {0, 0.05, 0} // floating origin is centered directly on saved player_pos
+	}
+	if cache.has_fos && cache.fos.has_player_rot {
+		spawn_yaw = -cache.fos.player_rot.z
+		spawn_pitch = clamp(-cache.fos.player_rot.x, -1.35, 1.35)
 	}
 	e := core.commands_create(commands)
 	core.commands_add(commands, e, core.Transform{
@@ -205,8 +211,8 @@ spawn_player_if_needed :: proc(
 	core.commands_add(commands, e, phys.collider_character(0.35, 1.8))
 	core.commands_add(commands, e, phys.Character_Move{})
 	core.commands_add(commands, e, F4_Player{
-		yaw        = 0.0,
-		pitch      = -0.05,
+		yaw        = spawn_yaw,
+		pitch      = spawn_pitch,
 		health     = 100,
 		max_health = 100,
 		ap         = 100,
@@ -334,6 +340,21 @@ f4_gameplay_tick :: proc(
 			cm.value.yaw = p.yaw
 			cm.value.pace = p.vats_active ? 0.25 : 1.0
 			cm.value.launch = {}
+		}
+
+		// Hold player at exact saved floor until solid floor collider exists under feet (or player moves)
+		if cache.has_fos && cache.fos.has_player_loc && mv == {0, 0} {
+			has_floor := false
+			if physics.ptr != nil && cache.refs_spawned >= 160 {
+				if _, hok := phys.raycast(physics, {0, 0.5, 0}, {0, -1, 0}, 2.2, ignore = pe); hok {
+					has_floor = true
+				}
+			}
+			if !has_floor {
+				if tr := core.edit(transforms, pe); tr != nil {
+					tr.position = {0, 0.05, 0}
+				}
+			}
 		}
 
 		// Camera eye sync

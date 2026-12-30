@@ -358,11 +358,15 @@ parse_shader_info :: proc(
 	if t == "BSLightingShaderProperty" {
 		first, ok0 := nr_i32(&sr)
 		if !ok0 {return}
-		s0 := get_nif_string(h, first)
 		name_idx := first
-		if !(ascii_has_suffix(s0, ".bgsm") || ascii_has_suffix(s0, ".bgem")) {
-			// In FO4 (user_version_2 == 130), shader_type precedes name_idx when name is not at offset 0.
-			if h.user_version_2 >= 130 && first >= 0 && first <= 22 {
+		if h.user_version_2 >= 130 {
+			// In FO4 (user_version_2 == 130), shader_type (u32) precedes name_idx (i32).
+			if second, ok1 := nr_i32(&sr); ok1 {
+				name_idx = second
+			}
+		} else {
+			s0 := get_nif_string(h, first)
+			if !(ascii_has_suffix(s0, ".bgsm") || ascii_has_suffix(s0, ".bgem")) && first >= 0 && first <= 22 {
 				if second, ok1 := nr_i32(&sr); ok1 {
 					name_idx = second
 				}
@@ -370,13 +374,8 @@ parse_shader_info :: proc(
 		}
 		mat_name := get_nif_string(h, name_idx)
 		if mat_name != "" {
-			low := normalize_path(mat_name, context.temp_allocator)
-			if strings.has_suffix(low, ".bgsm") || strings.has_suffix(low, ".bgem") {
-				if !strings.has_prefix(low, "materials/") {
-					shape.material_path = strings.concatenate({"materials/", low}, allocator)
-				} else {
-					shape.material_path = strings.clone(low, allocator)
-				}
+			if ascii_has_suffix(mat_name, ".bgsm") || ascii_has_suffix(mat_name, ".bgem") {
+				shape.material_path = normalize_material_path(mat_name, allocator)
 			}
 		}
 		// Skip extra_data + controller to read shader flags + texture_set
@@ -418,13 +417,8 @@ parse_shader_info :: proc(
 		if !ok0 {return}
 		mat_name := get_nif_string(h, name_idx)
 		if mat_name != "" {
-			low := normalize_path(mat_name, context.temp_allocator)
-			if strings.has_suffix(low, ".bgsm") || strings.has_suffix(low, ".bgem") {
-				if !strings.has_prefix(low, "materials/") {
-					shape.material_path = strings.concatenate({"materials/", low}, allocator)
-				} else {
-					shape.material_path = strings.clone(low, allocator)
-				}
+			if ascii_has_suffix(mat_name, ".bgsm") || ascii_has_suffix(mat_name, ".bgem") {
+				shape.material_path = normalize_material_path(mat_name, allocator)
 			}
 		}
 	}
@@ -505,26 +499,32 @@ parse_trishape :: proc(
 	has_nrm := (vflags & VF_NORMALS) != 0
 	full_prec := (vflags & VF_FULL_PRECISION) != 0 || is_dynamic
 
+	// Attribute byte offsets encoded in vdesc nibbles (4-byte units).
+	off_pos := int((vdesc >> 4) & 0xF) * 4
+	off_uv := int((vdesc >> 8) & 0xF) * 4
+	off_nrm := int((vdesc >> 16) & 0xF) * 4
+
 	for i in 0 ..< num_verts {
 		vo := i * vsize
 		cur := vo
 		p: [3]f32
 		if has_pos {
+			po := vo + off_pos
 			if full_prec {
-				if cur + 16 <= vo + vsize {
-					x, _ := endian.get_u32(vbuf[cur+0:cur+4], .Little)
-					y, _ := endian.get_u32(vbuf[cur+4:cur+8], .Little)
-					z, _ := endian.get_u32(vbuf[cur+8:cur+12], .Little)
+				if po + 16 <= vo + vsize {
+					x, _ := endian.get_u32(vbuf[po+0:po+4], .Little)
+					y, _ := endian.get_u32(vbuf[po+4:po+8], .Little)
+					z, _ := endian.get_u32(vbuf[po+8:po+12], .Little)
 					p = {transmute(f32)x, transmute(f32)y, transmute(f32)z}
-					cur += 16
+					cur = po + 16
 				}
 			} else {
-				if cur + 8 <= vo + vsize {
-					hx, _ := endian.get_u16(vbuf[cur+0:cur+2], .Little)
-					hy, _ := endian.get_u16(vbuf[cur+2:cur+4], .Little)
-					hz, _ := endian.get_u16(vbuf[cur+4:cur+6], .Little)
+				if po + 8 <= vo + vsize {
+					hx, _ := endian.get_u16(vbuf[po+0:po+2], .Little)
+					hy, _ := endian.get_u16(vbuf[po+2:po+4], .Little)
+					hz, _ := endian.get_u16(vbuf[po+4:po+6], .Little)
 					p = {half_to_f32(hx), half_to_f32(hy), half_to_f32(hz)}
-					cur += 8
+					cur = po + 8
 				}
 			}
 		}
@@ -533,21 +533,26 @@ parse_trishape :: proc(
 		}
 		positions[i] = world_xform.translation + world_xform.scale * (world_xform.rotation * p)
 
-		if has_uv && cur + 4 <= vo + vsize {
-			hu, _ := endian.get_u16(vbuf[cur+0:cur+2], .Little)
-			hv, _ := endian.get_u16(vbuf[cur+2:cur+4], .Little)
-			uvs[i] = {half_to_f32(hu), half_to_f32(hv)}
-			cur += 4
+		if has_uv {
+			uo := off_uv > 0 ? vo + off_uv : cur
+			if uo + 4 <= vo + vsize {
+				hu, _ := endian.get_u16(vbuf[uo+0:uo+2], .Little)
+				hv, _ := endian.get_u16(vbuf[uo+2:uo+4], .Little)
+				uvs[i] = {half_to_f32(hu), half_to_f32(hv)}
+				cur = uo + 4
+			}
 		}
 
 		n := [3]f32{0, 0, 1}
-		if has_nrm && cur + 4 <= vo + vsize {
-			nx := f32(vbuf[cur+0]) / 255.0 * 2.0 - 1.0
-			ny := f32(vbuf[cur+1]) / 255.0 * 2.0 - 1.0
-			nz := f32(vbuf[cur+2]) / 255.0 * 2.0 - 1.0
-			n = world_xform.rotation * [3]f32{nx, ny, nz}
-			if l := linalg.length(n); l > 1e-5 {n /= l} else {n = {0, 0, 1}}
-			cur += 4
+		if has_nrm {
+			no := off_nrm > 0 ? vo + off_nrm : cur
+			if no + 4 <= vo + vsize {
+				nx := f32(vbuf[no+0]) / 255.0 * 2.0 - 1.0
+				ny := f32(vbuf[no+1]) / 255.0 * 2.0 - 1.0
+				nz := f32(vbuf[no+2]) / 255.0 * 2.0 - 1.0
+				n = world_xform.rotation * [3]f32{nx, ny, nz}
+				if l := linalg.length(n); l > 1e-5 {n /= l} else {n = {0, 0, 1}}
+			}
 		}
 		normals[i] = n
 	}

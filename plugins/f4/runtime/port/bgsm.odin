@@ -100,8 +100,29 @@ mr_string :: proc(r: ^mat_reader, allocator := context.allocator) -> (string, bo
 normalize_texture_path :: proc(raw: string, allocator := context.allocator) -> string {
 	norm := normalize_path(raw, context.temp_allocator)
 	if len(norm) == 0 {return ""}
+	if idx := strings.index(norm, "/textures/"); idx >= 0 {
+		return strings.clone(norm[idx+1:], allocator)
+	}
+	if strings.has_prefix(norm, "data/textures/") {
+		return strings.clone(norm[5:], allocator)
+	}
 	if !strings.has_prefix(norm, "textures/") {
 		return strings.concatenate({"textures/", norm}, allocator)
+	}
+	return strings.clone(norm, allocator)
+}
+
+normalize_material_path :: proc(raw: string, allocator := context.allocator) -> string {
+	norm := normalize_path(raw, context.temp_allocator)
+	if len(norm) == 0 {return ""}
+	if idx := strings.index(norm, "/materials/"); idx >= 0 {
+		return strings.clone(norm[idx+1:], allocator)
+	}
+	if strings.has_prefix(norm, "data/materials/") {
+		return strings.clone(norm[5:], allocator)
+	}
+	if !strings.has_prefix(norm, "materials/") {
+		return strings.concatenate({"materials/", norm}, allocator)
 	}
 	return strings.clone(norm, allocator)
 }

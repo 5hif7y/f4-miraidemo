@@ -57,6 +57,7 @@ F4_Cache :: struct {
 	refs_spawned:    i32,
 	lands_built:     i32,
 	colliders_built: i32,
+	lights_spawned:  i32,
 	npcs_spawned:    i32,
 }
 
@@ -145,10 +146,12 @@ f4_bootstrap :: proc(
 					cache.fos = fos
 					cache.has_fos = true
 					fmt.printfln(
-						"[f4] imported .fos save: player='%s' lv=%d loc='%s' world=0x%08x cell=(%d,%d) pos=(%.1f,%.1f,%.1f) changeforms=%d",
+						"[f4] imported .fos save: player='%s' lv=%d loc='%s' world=0x%08x cell=(%d,%d) pos=(%.1f,%.1f,%.1f) rot=(%.2f,%.2f,%.2f) hour=%.2f changeforms=%d",
 						fos.player_name, fos.player_level, fos.player_location,
 						fos.worldspace_id, fos.cell_grid_x, fos.cell_grid_y,
-						fos.player_pos.x, fos.player_pos.y, fos.player_pos.z, fos.change_form_count,
+						fos.player_pos.x, fos.player_pos.y, fos.player_pos.z,
+						fos.player_rot.x, fos.player_rot.y, fos.player_rot.z,
+						fos.game_hour, fos.change_form_count,
 					)
 				} else {
 					fmt.printfln("[f4] failed to import .fos save: %s", save_path)
