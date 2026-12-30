@@ -542,4 +542,97 @@ test_real_fallout4_full_100pct_formats :: proc(t: ^testing.T) {
 		"f4_port 100%% formats OK: XWM/FUZ=%d LIP=%d BG=%d NIF_PHYS=%d BTO=%d TRI=%d UVD=%d WTHR=%d MSWP=%d SCOL=%d",
 		xwm_decoded, lip_parsed, bg_ok, nif_phys_ok, bto_ok, tri_ok, uvd_ok, wthr_ok, mswp_ok, scol_ok,
 	)
+
+	// 5. Real .bk2 (Bink 2) video container + frame packet layout + Bink Audio FFmpeg decode
+	bk2_names := [?]string{
+		"GameIntro_V3_B.bk2", "Intro.bk2", "MainMenuLoop.bk2",
+		"STRENGTH.bk2", "PERCEPTION.bk2", "ENDURANCE.bk2",
+		"CHARISMA.bk2", "INTELLIGENCE.bk2", "AGILITY.bk2", "LUCK.bk2",
+		"Endgame_FEMALE_A.bk2", "Endgame_FEMALE_B.bk2",
+		"Endgame_MALE_A.bk2", "Endgame_MALE_B.bk2",
+	}
+	bk2_ok, bk2_frames_total, bk2_audio_pcm_len := 0, 0, 0
+	for name in bk2_names {
+		p := fmt.tprintf("%s/Data/Video/%s", install, name)
+		bk, ok := bk2_load_file(p)
+		if ok {
+			bk2_ok += 1
+			bk2_frames_total += len(bk.frames)
+			testing.expect(t, bk.is_bink2 && bk.width == 1920 && bk.height == 1080, "expected 1080p KB2")
+			testing.expect(t, bk.bytes_parsed == bk.total_bytes, "expected 100% BK2 byte coverage")
+			if name == "GameIntro_V3_B.bk2" {
+				if pcm, pok := bk2_decode_audio_track_pcm(p, 0, 0.5, context.temp_allocator); pok {
+					bk2_audio_pcm_len = len(pcm)
+				}
+			}
+			bk2_destroy(&bk)
+		}
+	}
+	testing.expect(t, bk2_ok == len(bk2_names), "expected all 14 real Fallout 4 .bk2 files parsed at 100%")
+	testing.expect(t, bk2_audio_pcm_len > 10000, "expected real BK2 Bink Audio decoded via FFmpeg")
+
+	// 6. Real .txt metadata formats (Translate UTF-16LE, FontConfig, Responses, SubgraphData, AnimTextData, JSON, LineList)
+	txt_kinds: [Text_Data_Kind]int
+	txt_total := 0
+	txt_samples := [?]string{
+		"interface/translate_en.txt",
+		"interface/fontconfig.txt",
+		"meshes/responses/actorresponse.txt",
+		"meshes/actors/subgraphdata_humanracesubgraphdata.txt",
+		"meshes/actors/character/characterassets/humanracefacialboneregionsmale.txt",
+		"scripts/scriptarchiveorder.txt",
+	}
+	for tp in txt_samples {
+		raw, rok := vfs_read(&vfs, tp, context.temp_allocator)
+		if !rok {continue}
+		td, tok := textdata_parse(raw, tp)
+		if tok {
+			testing.expect(t, td.bytes_parsed == len(raw), "expected 100% txt byte coverage")
+			txt_kinds[td.kind] += 1
+			txt_total += 1
+			textdata_destroy(&td)
+		}
+	}
+	// Also sample binary AnimTextData (animationspeedinfo, animationstancedata, behaviorclipinformation)
+	anim_speed_ok, anim_stance_ok, anim_clips_ok := 0, 0, 0
+	for path, _ in vfs.index {
+		if !strings.has_suffix(path, ".txt") {continue}
+		if anim_speed_ok < 3 && strings.contains(path, "animationspeedinfo/") {
+			if raw, rok := vfs_read(&vfs, path, context.temp_allocator); rok {
+				if td, tok := textdata_parse(raw, path); tok {
+					if td.kind == .Anim_Speed_Info && td.bytes_parsed == len(raw) {anim_speed_ok += 1}
+					textdata_destroy(&td)
+				}
+			}
+		} else if anim_stance_ok < 3 && strings.contains(path, "animationstancedata/") {
+			if raw, rok := vfs_read(&vfs, path, context.temp_allocator); rok {
+				if td, tok := textdata_parse(raw, path); tok {
+					if td.kind == .Anim_Stance_Data && td.bytes_parsed == len(raw) {anim_stance_ok += 1}
+					textdata_destroy(&td)
+				}
+			}
+		} else if anim_clips_ok < 1 && strings.contains(path, "behaviorclipinformation") {
+			if raw, rok := vfs_read(&vfs, path, context.temp_allocator); rok {
+				if td, tok := textdata_parse(raw, path); tok {
+					if td.kind == .Anim_Behavior_Clips && td.bytes_parsed == len(raw) && len(td.behavior_paths) > 10 {
+						anim_clips_ok += 1
+					}
+					textdata_destroy(&td)
+				}
+			}
+		}
+		if anim_speed_ok >= 3 && anim_stance_ok >= 3 && anim_clips_ok >= 1 {break}
+	}
+	testing.expect(t, txt_kinds[.Translate_Table] >= 1, "expected UTF-16LE translate_en.txt parsed")
+	testing.expect(t, txt_kinds[.Font_Config] >= 1, "expected fontconfig.txt parsed")
+	testing.expect(t, txt_kinds[.Response_Map] >= 1, "expected actorresponse.txt parsed")
+	testing.expect(t, txt_kinds[.Subgraph_Table] >= 1, "expected subgraphdata TSV parsed")
+	testing.expect(t, txt_kinds[.JSON_Data] >= 1, "expected facial JSON parsed")
+	testing.expect(t, txt_kinds[.Line_List] >= 1, "expected scriptarchiveorder.txt parsed")
+	testing.expect(t, anim_speed_ok >= 3 && anim_stance_ok >= 3 && anim_clips_ok >= 1, "expected AnimTextData binary/hybrid .txt parsed")
+
+	fmt.printfln(
+		"BK2 + TXT 100%% OK: bk2=%d/14 (%d frames, audio_pcm=%d), txt_named=%d, anim_speed=%d, anim_stance=%d, anim_clips=%d",
+		bk2_ok, bk2_frames_total, bk2_audio_pcm_len, txt_total, anim_speed_ok, anim_stance_ok, anim_clips_ok,
+	)
 }
