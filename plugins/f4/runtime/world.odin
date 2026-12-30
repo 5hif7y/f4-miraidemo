@@ -8,6 +8,7 @@ import "core:strings"
 import ctime "core:time"
 import "mirai:asset"
 import "mirai:core"
+import gui "mirai:engine/gui"
 import render "mirai:engine/render"
 import "mirai:host"
 import "mirai:std/base"
@@ -21,18 +22,34 @@ FO4_TO_METERS :: f32(1.0 / 70.0)
 FO4_CELL_UNITS :: f32(4096.0)
 FO4_LAND_STEP_UNITS :: f32(128.0) // 4096 / 32
 
-MAX_NEW_MESHES_PER_TICK :: 1
-BURST_NEW_MESHES_PER_TICK :: 6
-BURST_REF_THRESHOLD :: 260
-MAX_SPAWN_REFS_PER_TICK :: 48
-MAX_LANDS_PER_TICK :: 1
+MAX_NEW_MESHES_PER_TICK :: 2
+BURST_NEW_MESHES_PER_TICK :: 12
+BURST_REF_THRESHOLD :: 1800
+MAX_INITIAL_REFS :: 1800
+MAX_SPAWN_REFS_PER_TICK :: 96
+MAX_LANDS_PER_TICK :: 2
 MAX_MESH_COLLIDERS :: 256
 MAX_POINT_LIGHTS :: 24
 SHADOW_CAST_DIST_SQ :: f32(45.0 * 45.0)
 LIGHT_SPAWN_DIST_SQ :: f32(55.0 * 55.0)
+CLUTTER_MAX_DIST_SQ :: f32(2600.0 * 2600.0)
 STREAM_TIME_BUDGET :: 2 * ctime.Millisecond
-BURST_TIME_BUDGET :: 8 * ctime.Millisecond
+BURST_TIME_BUDGET :: 12 * ctime.Millisecond
 TEXTURE_MAX_DIM :: 512
+
+@(private="file")
+is_distant_clutter :: proc(model_path: string) -> bool {
+	norm := port.normalize_path(model_path, context.temp_allocator)
+	return strings.contains(norm, "/clutter/") ||
+		strings.contains(norm, "/setdressing/") ||
+		strings.contains(norm, "/debris/") ||
+		strings.contains(norm, "/grass/") ||
+		strings.contains(norm, "/plants/") ||
+		strings.contains(norm, "/foliage/") ||
+		strings.contains(norm, "/markers/") ||
+		strings.contains(norm, "/effects/") ||
+		strings.contains(norm, "/fx/")
+}
 
 @(private="file")
 wants_mesh_collider :: proc(norm_path: string) -> bool {
@@ -116,8 +133,8 @@ ensure_base_materials :: proc(cache: ^F4_Cache, assets: ^host.Assets) {
 	}
 	if cache.terrain_mat == {} {
 		info := asset.MATERIAL_DEFAULTS
-		info.base_color = {0.28, 0.30, 0.22}
-		info.roughness = 0.95
+		info.base_color = {0.11, 0.12, 0.10}
+		info.roughness = 0.96
 		if id, ok := host.assets_material_generate(assets, info); ok {
 			cache.terrain_mat = id
 		}
@@ -187,9 +204,13 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 	alpha_ref := shape.alpha_ref
 	two_sided := shape.two_sided
 
+	is_glass := strings.contains(key, "glass") || strings.contains(key, "window")
+	is_bgem := false
+
 	if shape.material_path != "" {
 		if raw, rok := port.vfs_read(&cache.vfs, shape.material_path, context.temp_allocator); rok {
 			if m, mok := port.material_parse(raw, context.temp_allocator); mok {
+				is_bgem = m.kind == .BGEM
 				if m.diffuse_tex != "" {diff_path = m.diffuse_tex}
 				if m.normal_tex != "" {nrm_path = m.normal_tex}
 				if m.glow_tex != "" {glow_path = m.glow_tex}
@@ -198,7 +219,9 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 				if m.alpha_test_ref > 0 {alpha_ref = m.alpha_test_ref}
 				two_sided = two_sided || m.two_sided
 				info.base_color = m.base_color
-				info.roughness = clamp(1.0 - m.smoothness, 0.25, 0.96)
+				info.roughness = clamp(1.0 - m.smoothness, 0.18, 0.96)
+				info.specular_color = m.specular_color
+				info.specular_factor = clamp(m.specular_mult, 0.0, 1.0)
 				if m.alpha > 0 && m.alpha < 1 {info.opacity = m.alpha}
 				if m.emissive && m.emissive_mult > 0 {
 					// Mirai emission is in physical nits; scale FO4 emissive_mult so lamps visibly glow at dusk
@@ -212,7 +235,7 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 		info.maps.base_color.texture = tid
 	} else {
 		// Avoid blinding white untextured surfaces when a diffuse map is absent.
-		info.base_color = {0.26, 0.25, 0.24}
+		info.base_color = is_glass ? [3]f32{0.35, 0.42, 0.46} : [3]f32{0.26, 0.25, 0.24}
 	}
 	if nid := get_or_load_texture(cache, assets, nrm_path, false); nid != {} {
 		info.maps.normal.texture = nid
@@ -222,7 +245,14 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 	}
 
 	info.two_sided = two_sided
-	if alpha_test {
+	if is_glass && (alpha_blend || is_bgem || info.opacity < 0.99) {
+		info.alpha_mode = .Blend
+		info.opacity = clamp(info.opacity < 0.99 ? info.opacity : 0.38, 0.18, 0.62)
+		info.roughness = min(info.roughness, 0.14)
+		info.specular_factor = 1.0
+		info.ior = 1.5
+		info.two_sided = true
+	} else if alpha_test {
 		info.alpha_mode = .Mask
 		info.alpha_cutoff = alpha_ref > 0 ? f32(alpha_ref) / 255.0 : 0.5
 	} else if alpha_blend {
@@ -568,14 +598,19 @@ select_initial_world :: proc(
 		dy := r.pos.y - cache.origin_fo4.y
 		dz := r.pos.z - cache.origin_fo4.z
 		d2 := dx*dx + dy*dy + dz*dz
-		// Skip distant persistent-cell refs outside the 3x3 exterior streaming radius (~6500 FO4 units ≈ 93 m)
+		// Skip distant persistent-cell refs outside the 3x3 exterior streaming radius (~107 m)
 		if d2 > 7500.0 * 7500.0 {continue}
+		// Skip tiny non-structural clutter beyond ~37 m so streaming completes rapidly without CPU stalls
+		if d2 > CLUTTER_MAX_DIST_SQ && base_rec.kind != port.TAG_LIGH && is_distant_clutter(base_rec.model_path) {continue}
 		append(&ref_dists, Ref_Dist{idx = u32(ri), d2 = d2})
 	}
-	// Sort descending by distance so backward scan in f4_world_tick spawns closest refs first
-	slice.sort_by(ref_dists[:], proc(a, b: Ref_Dist) -> bool {return a.d2 > b.d2})
-	reserve(&cache.pending_refs, len(ref_dists))
-	for rd in ref_dists {append(&cache.pending_refs, rd.idx)}
+	// Sort ascending first to keep the closest MAX_INITIAL_REFS, then reverse so backward scan spawns closest first
+	slice.sort_by(ref_dists[:], proc(a, b: Ref_Dist) -> bool {return a.d2 < b.d2})
+	keep := min(len(ref_dists), MAX_INITIAL_REFS)
+	reserve(&cache.pending_refs, keep)
+	for k := keep - 1; k >= 0; k -= 1 {
+		append(&cache.pending_refs, ref_dists[k].idx)
+	}
 }
 
 @(private="file")
@@ -672,6 +707,12 @@ ensure_default_scene_rig :: proc(
 	core.commands_add(commands, e_vol, core.Transient{})
 	core.commands_add(commands, e_vol, view_vol)
 
+	if hud_id, hok := base.asset_id_parse(F4_HUD_UI_HEX); hok {
+		e_hud := core.commands_create(commands)
+		core.commands_add(commands, e_hud, core.Transient{})
+		core.commands_add(commands, e_hud, gui.UI_Screen{asset = hud_id})
+	}
+
 	if cameras == nil || core.count(cameras) == 0 {
 		e := core.commands_create(commands)
 		core.commands_add(commands, e, core.Transient{})
@@ -725,13 +766,14 @@ f4_world_tick :: proc(
 	}
 
 	// Stream static REFR meshes, lights + colliders with per-tick time and mesh budgets.
-	// Scan backward without head-of-line blocking so cached meshes keep spawning even if mesh_budget == 0.
+	// Scan backward without head-of-line blocking, bounded to 64 misses when mesh_budget == 0.
 	mesh_budget := burst ? BURST_NEW_MESHES_PER_TICK : MAX_NEW_MESHES_PER_TICK
 	spawned_this_tick := 0
+	misses := 0
 	vscratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
 	vscripts := make([dynamic]string, 0, 2, context.temp_allocator)
 	i := len(cache.pending_refs) - 1
-	for i >= 0 && spawned_this_tick < MAX_SPAWN_REFS_PER_TICK && ctime.tick_since(t0) < budget {
+	for i >= 0 && spawned_this_tick < MAX_SPAWN_REFS_PER_TICK && misses < 64 && ctime.tick_since(t0) < budget {
 		ri := cache.pending_refs[i]
 		ref := cache.esm.refs[ri]
 		base_rec, bok := port.esm_find_by_id(&cache.esm, ref.base_id)
@@ -777,6 +819,7 @@ f4_world_tick :: proc(
 
 		mesh_id, ready := get_or_load_nif_mesh(cache, assets, base_rec.model_path, &mesh_budget)
 		if !ready {
+			misses += 1
 			i -= 1
 			continue
 		}

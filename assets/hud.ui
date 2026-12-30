@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "id": "f4000000000000000000000000000001",
+  "tokens": {
+    "pip_green": "#18ff76eb",
+    "pip_dim": "#18ff76a8",
+    "pip_stroke": "#18ff76c8",
+    "pip_track": "#061a0c96",
+    "pip_shadow": "#001406d4"
+  },
+  "styles": {
+    "f4_label": {
+      "size": 14,
+      "font": "semibold",
+      "color": "pip_green"
+    },
+    "f4_small": {
+      "size": 12,
+      "color": "pip_dim"
+    },
+    "f4_bar": {
+      "width": 180,
+      "height": 10,
+      "fill": "pip_green",
+      "track": "pip_track",
+      "stroke": "pip_stroke",
+      "border": 1
+    },
+    "f4_compass_box": {
+      "padding": [12, 4],
+      "fill": "pip_track",
+      "stroke": "pip_stroke",
+      "border": 1
+    },
+    "f4_tick_v": {
+      "width": 2,
+      "height": 7,
+      "fill": "pip_dim"
+    },
+    "f4_tick_h": {
+      "width": 7,
+      "height": 2,
+      "fill": "pip_dim"
+    }
+  },
+  "nodes": [
+    {
+      "name": "xhair",
+      "kind": "Box",
+      "direction": "column",
+      "align_x": "center",
+      "gap": 4,
+      "float": {"to": "Safe", "anchor": "Center", "pivot": "Center", "offset": [0, 0]},
+      "children": [
+        {"kind": "Box", "style": "f4_tick_v"},
+        {
+          "kind": "Box",
+          "direction": "row",
+          "align_y": "center",
+          "gap": 10,
+          "children": [
+            {"kind": "Box", "style": "f4_tick_h"},
+            {"kind": "Box", "style": "f4_tick_h"}
+          ]
+        },
+        {"kind": "Box", "style": "f4_tick_v"}
+      ]
+    },
+    {
+      "name": "hp_panel",
+      "kind": "Box",
+      "direction": "row",
+      "align_y": "center",
+      "gap": 8,
+      "float": {"to": "Safe", "anchor": "Bottom_Left", "pivot": "Bottom_Left", "offset": [28, -24]},
+      "children": [
+        {"kind": "Text", "style": "f4_label", "text": "HP"},
+        {"name": "hp_bar", "kind": "Progress", "style": "f4_bar", "bind_value": "F4_HUD.health_pct"}
+      ]
+    },
+    {
+      "name": "compass_panel",
+      "kind": "Box",
+      "direction": "column",
+      "align_x": "center",
+      "gap": 3,
+      "float": {"to": "Safe", "anchor": "Bottom_Center", "pivot": "Bottom_Center", "offset": [0, -20]},
+      "children": [
+        {
+          "kind": "Box",
+          "style": "f4_compass_box",
+          "children": [
+            {"name": "compass_text", "kind": "Text", "style": "f4_label", "text": "{F4_HUD.compass}"}
+          ]
+        },
+        {"name": "loc_text", "kind": "Text", "style": "f4_small", "text": "{F4_HUD.location}"}
+      ]
+    },
+    {
+      "name": "ap_panel",
+      "kind": "Box",
+      "direction": "column",
+      "align_x": "end",
+      "gap": 4,
+      "float": {"to": "Safe", "anchor": "Bottom_Right", "pivot": "Bottom_Right", "offset": [-28, -24]},
+      "children": [
+        {"name": "ammo_text", "kind": "Text", "style": "f4_label", "text": "AMMO {F4_HUD.ammo}"},
+        {
+          "kind": "Box",
+          "direction": "row",
+          "align_y": "center",
+          "gap": 8,
+          "children": [
+            {"name": "ap_bar", "kind": "Progress", "style": "f4_bar", "bind_value": "F4_HUD.ap_pct"},
+            {"kind": "Text", "style": "f4_label", "text": "AP"}
+          ]
+        }
+      ]
+    },
+    {
+      "name": "notif_panel",
+      "kind": "Box",
+      "direction": "column",
+      "gap": 4,
+      "float": {"to": "Safe", "anchor": "Top_Left", "pivot": "Top_Left", "offset": [24, 24]},
+      "children": [
+        {"name": "notif_text", "kind": "Text", "style": "f4_label", "text": "{F4_HUD.notification}"},
+        {"name": "prompt_text", "kind": "Text", "style": "f4_label", "text": "{F4_HUD.interact_prompt}"}
+      ]
+    }
+  ]
+}

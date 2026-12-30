@@ -84,6 +84,7 @@ F4_HUD :: struct {
 	interact_prompt:   [64]u8  `mirai:"text"`,
 	notification:      [96]u8  `mirai:"text"`,
 	location:          [48]u8  `mirai:"text"`,
+	compass:           [48]u8  `mirai:"text"`,
 	inventory_summary: [128]u8 `mirai:"text"`,
 }
 
@@ -470,6 +471,7 @@ f4_gameplay_tick :: proc(
 				loc_name = cache.fos.player_location
 			}
 			base.text_set(hud.location[:], loc_name)
+			base.text_set(hud.compass[:], compass_string(p.yaw))
 			if !cache.hud_inv_built {
 				if inv, iok := core.get(inventories, pe); iok {
 					sb := strings.builder_make(context.temp_allocator)
