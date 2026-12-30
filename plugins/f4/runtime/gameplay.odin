@@ -3,6 +3,7 @@ package f4
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
+import "core:os"
 import "core:strings"
 import mixer "mirai:audio"
 import "mirai:core"
@@ -202,6 +203,12 @@ spawn_player_if_needed :: proc(
 		spawn_yaw = -cache.fos.player_rot.z
 		spawn_pitch = clamp(-cache.fos.player_rot.x, -1.35, 1.35)
 	}
+	cam_env := strings.to_lower(os.get_env("F4_CAMERA", context.temp_allocator), context.temp_allocator)
+	if cam_env == "1st" {
+		cache.third_person = false
+	} else if cam_env == "3rd" || cache.has_fos {
+		cache.third_person = true
+	}
 	e := core.commands_create(commands)
 	core.commands_add(commands, e, core.Transform{
 		position = spawn_pos,
@@ -358,18 +365,41 @@ f4_gameplay_tick :: proc(
 			}
 		}
 
-		// Camera eye sync
-		eye := [3]f32{0, 6, 12}
+		// Camera sync (3rd-person over-the-shoulder or 1st-person) + player character visual sync
+		player_pos := [3]f32{0, 0.05, 0}
 		if tr, ok := core.get(transforms, pe); ok {
-			eye = tr.position + {0, PLAYER_EYE_HEIGHT, 0}
+			player_pos = tr.position
 		}
+		eye := player_pos + {0, PLAYER_EYE_HEIGHT, 0}
 		dir := look_direction(p.yaw, p.pitch)
 		cam_rot := look_quat(p.yaw, p.pitch)
+
+		// Sync equipped character visual meshes with player feet & facing yaw
+		if len(cache.player_visual_ents) > 0 {
+			pyq := linalg.quaternion_angle_axis_f32(p.yaw, {0, 1, 0})
+			prot: mm.Quat
+			prot.x, prot.y, prot.z, prot.w = pyq.x, pyq.y, pyq.z, pyq.w
+			vis_pos := player_pos + {0, 1.66, 0} // FO4 skinned meshes have neck origin at z=0 (~1.66m above feet)
+			vis_scale := cache.third_person ? [3]f32{1, 1, 1} : [3]f32{0, 0, 0}
+			for ve in cache.player_visual_ents {
+				if vtr := core.edit(transforms, ve); vtr != nil {
+					vtr.position = vis_pos
+					vtr.rotation = prot
+					vtr.scale = vis_scale
+				}
+			}
+		}
+
+		cam_pos := eye
+		if cache.third_person {
+			// Over-the-shoulder 3rd-person framing matching Fallout 4 default (character in lower-left third)
+			cam_pos = player_pos + {0, 1.72, 0} - dir * 1.56 + right * 0.24
+		}
 
 		cit := core.rows(cameras)
 		for ce, _ in core.each(&cit) {
 			if ctr := core.edit(transforms, ce); ctr != nil {
-				ctr.position = eye
+				ctr.position = cam_pos
 				ctr.rotation = cam_rot
 			}
 			break

@@ -10,7 +10,7 @@
   },
   "styles": {
     "f4_label": {
-      "size": 14,
+      "size": 16,
       "font": "semibold",
       "color": "pip_green"
     },
@@ -19,28 +19,28 @@
       "color": "pip_dim"
     },
     "f4_bar": {
-      "width": 180,
-      "height": 10,
+      "width": 220,
+      "height": 11,
       "fill": "pip_green",
       "track": "pip_track",
       "stroke": "pip_stroke",
       "border": 1
     },
     "f4_compass_box": {
-      "padding": [12, 4],
-      "fill": "pip_track",
+      "padding": [16, 4],
+      "fill": "#00000000",
       "stroke": "pip_stroke",
       "border": 1
     },
     "f4_tick_v": {
       "width": 2,
-      "height": 7,
-      "fill": "pip_dim"
+      "height": 18,
+      "fill": "pip_green"
     },
     "f4_tick_h": {
-      "width": 7,
+      "width": 18,
       "height": 2,
-      "fill": "pip_dim"
+      "fill": "pip_green"
     }
   },
   "nodes": [
@@ -49,7 +49,7 @@
       "kind": "Box",
       "direction": "column",
       "align_x": "center",
-      "gap": 4,
+      "gap": 24,
       "float": {"to": "Safe", "anchor": "Center", "pivot": "Center", "offset": [0, 0]},
       "children": [
         {"kind": "Box", "style": "f4_tick_v"},
@@ -57,7 +57,7 @@
           "kind": "Box",
           "direction": "row",
           "align_y": "center",
-          "gap": 10,
+          "gap": 62,
           "children": [
             {"kind": "Box", "style": "f4_tick_h"},
             {"kind": "Box", "style": "f4_tick_h"}

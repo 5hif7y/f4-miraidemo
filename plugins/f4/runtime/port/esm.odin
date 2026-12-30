@@ -20,6 +20,7 @@ TAG_LAND :: FourCC{'L', 'A', 'N', 'D'}
 TAG_STAT :: FourCC{'S', 'T', 'A', 'T'}
 TAG_WEAP :: FourCC{'W', 'E', 'A', 'P'}
 TAG_ARMO :: FourCC{'A', 'R', 'M', 'O'}
+TAG_ARMA :: FourCC{'A', 'R', 'M', 'A'}
 TAG_NPC  :: FourCC{'N', 'P', 'C', '_'}
 TAG_QUST :: FourCC{'Q', 'U', 'S', 'T'}
 TAG_CONT :: FourCC{'C', 'O', 'N', 'T'}
@@ -36,8 +37,11 @@ TAG_VMAD :: FourCC{'V', 'M', 'A', 'D'}
 TAG_EDID :: FourCC{'E', 'D', 'I', 'D'}
 TAG_FULL :: FourCC{'F', 'U', 'L', 'L'}
 TAG_MODL :: FourCC{'M', 'O', 'D', 'L'}
+TAG_MOD2 :: FourCC{'M', 'O', 'D', '2'}
+TAG_MOD3 :: FourCC{'M', 'O', 'D', '3'}
 TAG_NAME :: FourCC{'N', 'A', 'M', 'E'}
 TAG_XSCL :: FourCC{'X', 'S', 'C', 'L'}
+TAG_XESP :: FourCC{'X', 'E', 'S', 'P'}
 TAG_DATA :: FourCC{'D', 'A', 'T', 'A'}
 TAG_XCLC :: FourCC{'X', 'C', 'L', 'C'}
 TAG_VHGT :: FourCC{'V', 'H', 'G', 'T'}
@@ -55,7 +59,9 @@ Form_Record :: struct {
 	edid:         string,
 	full_id:      u32,    // localized string ID (or 0)
 	full_text:    string, // inline FULL text if non-localized
-	model_path:   string, // MODL subrecord if present
+	model_path:   string, // MODL subrecord if present (or ARMA MOD2 male model)
+	female_model: string, // ARMA MOD3 female model if present
+	arma_ids:     [3]u32, // up to 3 ARMA FormIDs referenced by ARMO MODL
 	light_radius: f32,    // LIGH DATA radius (FO4 units)
 	light_color:  [3]f32, // LIGH DATA RGB [0..1]
 	light_fade:   f32,    // LIGH DATA fade intensity multiplier
@@ -75,15 +81,17 @@ Cell_Info :: struct {
 }
 
 Ref_Info :: struct {
-	form_id:  u32,
-	base_id:  u32,
-	cell_id:  u32,
-	world_id: u32,
-	pos:      [3]f32,
-	rot:      [3]f32,
-	scale:    f32,
-	flags:    u32,
-	is_actor: bool,
+	form_id:         u32,
+	base_id:         u32,
+	cell_id:         u32,
+	world_id:        u32,
+	pos:             [3]f32,
+	rot:             [3]f32,
+	scale:           f32,
+	flags:           u32,
+	enable_parent:   u32,
+	enable_opposite: bool,
+	is_actor:        bool,
 }
 
 Land_Info :: struct {
@@ -308,6 +316,7 @@ parse_group_range :: proc(
 			tag == TAG_WRLD ||
 			tag == TAG_WEAP ||
 			tag == TAG_ARMO ||
+			tag == TAG_ARMA ||
 			tag == TAG_NPC ||
 			tag == TAG_QUST ||
 			tag == TAG_CONT ||
@@ -330,6 +339,8 @@ parse_group_range :: proc(
 				ref_base: u32
 				ref_pos, ref_rot: [3]f32
 				ref_scale := f32(1.0)
+				ref_enable_parent := u32(0)
+				ref_enable_opposite := false
 				has_data := false
 
 				for {
@@ -347,11 +358,33 @@ parse_group_range :: proc(
 							rec.full_text = intern_record_string(store, cstr_slice(sdata), compressed, allocator)
 						}
 					case TAG_MODL:
-						rec.model_path = intern_record_string(store, cstr_slice(sdata), compressed, allocator)
+						if tag == TAG_ARMO && len(sdata) == 4 {
+							for &slot in rec.arma_ids {
+								if slot == 0 {
+									slot = get_u32le(sdata, 0)
+									break
+								}
+							}
+						} else if tag != TAG_ARMA {
+							rec.model_path = intern_record_string(store, cstr_slice(sdata), compressed, allocator)
+						}
+					case TAG_MOD2:
+						if tag == TAG_ARMA {
+							rec.model_path = intern_record_string(store, cstr_slice(sdata), compressed, allocator)
+						}
+					case TAG_MOD3:
+						if tag == TAG_ARMA {
+							rec.female_model = intern_record_string(store, cstr_slice(sdata), compressed, allocator)
+						}
 					case TAG_NAME:
 						if len(sdata) >= 4 {ref_base = get_u32le(sdata, 0)}
 					case TAG_XSCL:
 						if len(sdata) >= 4 {ref_scale = get_f32le(sdata, 0)}
+					case TAG_XESP:
+						if len(sdata) >= 8 {
+							ref_enable_parent = get_u32le(sdata, 0)
+							ref_enable_opposite = (get_u32le(sdata, 4) & 0x01) != 0
+						}
 					case TAG_DATA:
 						if (tag == TAG_REFR || tag == TAG_ACHR) && len(sdata) >= 24 {
 							ref_pos = {get_f32le(sdata, 0), get_f32le(sdata, 4), get_f32le(sdata, 8)}
@@ -386,15 +419,17 @@ parse_group_range :: proc(
 					store.cell_by_id[form_id] = cidx
 				} else if (tag == TAG_REFR || tag == TAG_ACHR) && ref_base != 0 && has_data {
 					append(&store.refs, Ref_Info{
-						form_id  = form_id,
-						base_id  = ref_base,
-						cell_id  = cur_cell,
-						world_id = cur_world,
-						pos      = ref_pos,
-						rot      = ref_rot,
-						scale    = ref_scale,
-						flags    = flags,
-						is_actor = tag == TAG_ACHR,
+						form_id         = form_id,
+						base_id         = ref_base,
+						cell_id         = cur_cell,
+						world_id        = cur_world,
+						pos             = ref_pos,
+						rot             = ref_rot,
+						scale           = ref_scale,
+						flags           = flags,
+						enable_parent   = ref_enable_parent,
+						enable_opposite = ref_enable_opposite,
+						is_actor        = tag == TAG_ACHR,
 					})
 					if cidx, cok := store.cell_by_id[cur_cell]; cok {
 						store.cells[cidx].ref_count += 1

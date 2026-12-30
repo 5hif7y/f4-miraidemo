@@ -32,19 +32,22 @@ F4_Cache :: struct {
 	has_fos:       bool,
 	fos:           port.FOS_Save,
 	// World streaming & GPU asset caches
-	world_ready:    bool,
-	player_spawned: bool,
-	sound_ready:    bool,
-	hud_inv_built:  bool,
-	origin_fo4:     [3]f32,
-	world_id:       u32,
-	center_gx:      i32,
-	center_gy:      i32,
-	active_cells:   [dynamic]u32,
-	pending_refs:   [dynamic]u32, // indices into esm.refs waiting to spawn
-	pending_actors: [dynamic]u32, // indices into esm.refs (ACHR) waiting to spawn
-	pending_lands:  [dynamic]u32, // indices into esm.lands waiting to build
-	spawned_ents:   [dynamic]core.Entity,
+	world_ready:         bool,
+	player_spawned:      bool,
+	player_visual_built: bool,
+	third_person:        bool,
+	sound_ready:         bool,
+	hud_inv_built:       bool,
+	origin_fo4:          [3]f32,
+	world_id:            u32,
+	center_gx:           i32,
+	center_gy:           i32,
+	active_cells:        [dynamic]u32,
+	pending_refs:        [dynamic]u32, // indices into esm.refs waiting to spawn
+	pending_actors:      [dynamic]u32, // indices into esm.refs (ACHR) waiting to spawn
+	pending_lands:       [dynamic]u32, // indices into esm.lands waiting to build
+	spawned_ents:        [dynamic]core.Entity,
+	player_visual_ents:  [dynamic]core.Entity,
 	tex_ids:        map[string]base.Asset_Id,
 	mat_ids:        map[string]base.Asset_Id,
 	mesh_ids:       map[string]base.Asset_Id,
@@ -67,6 +70,7 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.pending_actors)
 	delete(cache.pending_lands)
 	delete(cache.spawned_ents)
+	delete(cache.player_visual_ents)
 	for k, _ in cache.tex_ids {delete(k)}
 	delete(cache.tex_ids)
 	for k, _ in cache.mat_ids {delete(k)}

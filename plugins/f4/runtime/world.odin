@@ -101,7 +101,7 @@ fo4_rot_to_mirai_quat :: proc(rot: [3]f32) -> mm.Quat {
 		sz, cz, 0,
 		0, 0, 1,
 	}
-	m_fo4 := rz * ry * rx
+	m_fo4 := rx * ry * rz
 
 	// P maps FO4 (x, y, z) -> Mirai (x, z, -y)
 	p := matrix[3, 3]f32{
@@ -133,8 +133,8 @@ ensure_base_materials :: proc(cache: ^F4_Cache, assets: ^host.Assets) {
 	}
 	if cache.terrain_mat == {} {
 		info := asset.MATERIAL_DEFAULTS
-		info.base_color = {0.05, 0.055, 0.048}
-		info.roughness = 0.98
+		info.base_color = {0.032, 0.035, 0.032}
+		info.roughness = 0.99
 		if id, ok := host.assets_material_generate(assets, info); ok {
 			cache.terrain_mat = id
 		}
@@ -188,6 +188,43 @@ get_or_load_texture :: proc(cache: ^F4_Cache, assets: ^host.Assets, path: string
 }
 
 @(private="file")
+get_or_load_smooth_spec_texture :: proc(
+	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	path: string,
+	smoothness: f32,
+) -> base.Asset_Id {
+	if path == "" {return {}}
+	// Quantize smoothness to 10% buckets for cache sharing across materials
+	sbucket := int(math.round(clamp(smoothness, 0.1, 1.0) * 10.0))
+	mr_key := fmt.tprintf("mr%d:%s", sbucket, path)
+	if id, known := cache.tex_ids[mr_key]; known {return id}
+
+	id: base.Asset_Id
+	if raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator, max_dim = 128); rok {
+		if px, w, h, _, dok := port.dds_decode_rgba8(raw, 128, context.temp_allocator); dok {
+			sm := clamp(smoothness, 0.15, 1.0)
+			// Fallout 4 _s.dds (BC5): R = specular mask, G = glossiness.
+			// Convert to linear Mirai metallic_roughness (G = roughness, B = metallic) + specular (A = spec).
+			for i := 0; i + 3 < len(px); i += 4 {
+				spec := px[i + 0]
+				gloss := f32(px[i + 1]) / 255.0
+				rough := clamp(1.0 - gloss * sm, 0.14, 0.98)
+				px[i + 0] = 255
+				px[i + 1] = u8(rough * 255.0)
+				px[i + 2] = 0
+				px[i + 3] = spec
+			}
+			if made, mok := host.assets_texture_generate(assets, px, w, h, false, mr_key); mok {
+				id = made
+			}
+		}
+	}
+	cache.tex_ids[strings.clone(mr_key)] = id
+	return id
+}
+
+@(private="file")
 get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port.NIF_Shape) -> base.Asset_Id {
 	key := shape.material_path
 	if key == "" {key = shape.diffuse_tex}
@@ -198,13 +235,17 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 	info.roughness = 0.8
 	diff_path := shape.diffuse_tex
 	nrm_path := shape.normal_tex
+	smooth_path := shape.smooth_tex
 	glow_path := shape.glow_tex
 	alpha_test := shape.alpha_test
 	alpha_blend := shape.alpha_blend
 	alpha_ref := shape.alpha_ref
 	two_sided := shape.two_sided
+	bgsm_smoothness := f32(0.85)
+	bgsm_spec_mult := f32(0.75)
 
 	is_glass := strings.contains(key, "glass") || strings.contains(key, "window")
+	is_lamp := strings.contains(key, "light") || strings.contains(key, "lamp") || strings.contains(key, "bulb")
 	is_bgem := false
 
 	if shape.material_path != "" {
@@ -213,20 +254,27 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 				is_bgem = m.kind == .BGEM
 				if m.diffuse_tex != "" {diff_path = m.diffuse_tex}
 				if m.normal_tex != "" {nrm_path = m.normal_tex}
+				if m.smooth_spec_tex != "" {smooth_path = m.smooth_spec_tex}
 				if m.glow_tex != "" {glow_path = m.glow_tex}
 				alpha_test = alpha_test || m.alpha_test
 				alpha_blend = alpha_blend || m.alpha_blend
 				if m.alpha_test_ref > 0 {alpha_ref = m.alpha_test_ref}
 				two_sided = two_sided || m.two_sided
 				info.base_color = m.base_color
-				// BGSM smoothness multiplies the _s.dds gloss channel (which averages ~0.4-0.6), so scale it to avoid wet/plastic metal
+				bgsm_smoothness = m.smoothness
+				bgsm_spec_mult = m.specular_mult
+				// Fallback scalar roughness when _s.dds is absent
 				info.roughness = clamp(1.0 - m.smoothness * 0.55, 0.42, 0.96)
 				info.specular_color = m.specular_color
 				info.specular_factor = clamp(m.specular_mult * 0.65, 0.0, 0.85)
 				if m.alpha > 0 && m.alpha < 1 {info.opacity = m.alpha}
 				if m.emissive && m.emissive_mult > 0 {
+					ec := m.emissive_color
+					if is_lamp && ec.x > 0.9 && ec.y > 0.9 && ec.z > 0.9 {
+						ec = {1.0, 0.90, 0.64} // warm industrial bulb glow matching Fallout 4 catwalk lamps
+					}
 					// Mirai emission is in physical nits; scale FO4 emissive_mult so lamps visibly glow at dusk (EV100 ~11.5)
-					info.emission = m.emissive_color * clamp(m.emissive_mult * 450.0, 300.0, 1800.0)
+					info.emission = ec * clamp(m.emissive_mult * 450.0, 300.0, 1800.0)
 				}
 			}
 		}
@@ -240,6 +288,15 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 	}
 	if nid := get_or_load_texture(cache, assets, nrm_path, false); nid != {} {
 		info.maps.normal.texture = nid
+	}
+	if !is_glass {
+		if mrid := get_or_load_smooth_spec_texture(cache, assets, smooth_path, bgsm_smoothness); mrid != {} {
+			info.maps.metallic_roughness.texture = mrid
+			info.maps.specular.texture = mrid
+			info.roughness = 1.0
+			info.metallic = 0.0
+			info.specular_factor = clamp(bgsm_spec_mult, 0.0, 1.0)
+		}
 	}
 	if gid := get_or_load_texture(cache, assets, glow_path, true); gid != {} {
 		info.maps.emission.texture = gid
@@ -587,6 +644,14 @@ select_initial_world :: proc(
 	for r, ri in cache.esm.refs {
 		if r.cell_id not_in active_set {continue}
 		if (r.flags & (port.RECORD_FLAG_DELETED | port.RECORD_FLAG_DISABLED)) != 0 {continue}
+		if r.enable_parent != 0 {
+			if ep, epok := port.esm_find_by_id(&cache.esm, r.enable_parent); epok {
+				parent_disabled := (ep.flags & port.RECORD_FLAG_DISABLED) != 0
+				if (!r.enable_opposite && parent_disabled) || (r.enable_opposite && !parent_disabled) {
+					continue
+				}
+			}
+		}
 		if r.is_actor {
 			if len(cache.pending_actors) < NPC_MAX_ACTIVE * 2 {
 				append(&cache.pending_actors, u32(ri))
@@ -595,6 +660,12 @@ select_initial_world :: proc(
 		}
 		base_rec, bok := port.esm_find_by_id(&cache.esm, r.base_id)
 		if !bok || (base_rec.model_path == "" && base_rec.kind != port.TAG_LIGH) {continue}
+		if base_rec.kind != port.TAG_LIGH {
+			low_mp := port.normalize_path(base_rec.model_path, context.temp_allocator)
+			if strings.contains(low_mp, "/markers/") || strings.contains(low_mp, "/effects/") || strings.contains(low_mp, "marker") {
+				continue
+			}
+		}
 		dx := r.pos.x - cache.origin_fo4.x
 		dy := r.pos.y - cache.origin_fo4.y
 		dz := r.pos.z - cache.origin_fo4.z
@@ -642,19 +713,19 @@ ensure_default_scene_rig :: proc(
 	view_vol.exposure.adaptation = 2.5
 
 	if hour >= 18.5 && hour <= 21.5 {
-		// Dusk / twilight (e.g. Save 5 at 20.32h: moody deep-blue twilight + warm pink horizon)
+		// Dusk / twilight (e.g. Save 5 at 20.32h: moody deep-blue twilight + warm pink-violet horizon)
 		t := clamp((hour - 18.5) / 3.0, 0.0, 1.0)
-		sun_pitch = math.lerp(f32(-0.10), f32(-0.012), t)
-		sun_yaw = 1.65
-		sun_cfg.color = {0.88, 0.56, 0.60}
-		sun_cfg.illuminance = math.lerp(f32(3400.0), f32(450.0), t)
-		sun_cfg.indirect = 0.30
+		sun_pitch = math.lerp(f32(-0.08), f32(-0.015), t)
+		sun_yaw = -1.75
+		sun_cfg.color = {1.0, 0.56, 0.62}
+		sun_cfg.illuminance = math.lerp(f32(3200.0), f32(420.0), t)
+		sun_cfg.indirect = 0.26
 		sky_cfg.atmosphere = true
 		sky_cfg.use_background = false
-		sky_cfg.tint = {0.24, 0.24, 0.48}
-		sky_cfg.background = {10, 12, 24}
-		view_vol.sky_scale = math.lerp(f32(0.32), f32(0.14), t)
-		view_vol.tint = {0.74, 0.86, 1.15}
+		sky_cfg.tint = {0.42, 0.26, 0.46}
+		sky_cfg.background = {12, 10, 22}
+		view_vol.sky_scale = math.lerp(f32(0.28), f32(0.12), t)
+		view_vol.tint = {0.76, 0.85, 1.12}
 		// Manual EV100 (~11.5) matches Fallout 4's deep moody dusk contrast while letting warm streetlamps pop
 		view_vol.exposure.mode = .Manual
 		view_vol.exposure.aperture = 8.0
@@ -745,6 +816,87 @@ ensure_default_scene_rig :: proc(
 	}
 }
 
+// Spawns the player character's 3rd-person visual meshes (head, hands, Vault suit + equipped armor from .fos).
+@(private="package")
+spawn_player_visuals :: proc(
+	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	commands: core.Commands,
+) {
+	if cache.player_visual_built || assets == nil {return}
+	cache.player_visual_built = true
+
+	female := cache.has_fos && cache.fos.player_female
+	paths := make([dynamic]string, 0, 12, context.temp_allocator)
+
+	// Base head (face + rear scalp) and hands
+	append(&paths, female ? "meshes/actors/character/characterassets/basefemalehead.nif" : "meshes/actors/character/characterassets/basemalehead.nif")
+	append(&paths, female ? "meshes/actors/character/characterassets/faceparts/femaleheadrear.nif" : "meshes/actors/character/characterassets/faceparts/maleheadrear.nif")
+	append(&paths, female ? "meshes/actors/character/characterassets/femalehands.nif" : "meshes/actors/character/characterassets/malehands.nif")
+
+	// Resolve equipped human ARMO -> ARMA models from Save ChangeForm
+	added_suit := false
+	if cache.has_fos && len(cache.fos.player_ref_ids) > 0 {
+		for fid in cache.fos.player_ref_ids {
+			rec, ok := port.esm_find_by_id(&cache.esm, fid)
+			if !ok || rec.kind != port.TAG_ARMO {continue}
+			low_ed := strings.to_lower(rec.edid, context.temp_allocator)
+			// Skip non-human / tiny / enemy armors
+			if strings.contains(low_ed, "supermutant") || strings.contains(low_ed, "powerarmor") ||
+				strings.contains(low_ed, "ring") || strings.contains(low_ed, "glasses") ||
+				strings.contains(low_ed, "raidermod") || strings.contains(low_ed, "pipboy") {
+				continue
+			}
+			// Pick the best human ARMA (prefer non-dog, non-heavy when multiple exist)
+			chosen_model := ""
+			for aid in rec.arma_ids {
+				if aid == 0 {continue}
+				arma, aok := port.esm_find_by_id(&cache.esm, aid)
+				if !aok || arma.kind != port.TAG_ARMA {continue}
+				mp := female && arma.female_model != "" ? arma.female_model : arma.model_path
+				if mp == "" {continue}
+				low_mp := strings.to_lower(mp, context.temp_allocator)
+				if strings.contains(low_mp, "dog.nif") || strings.contains(low_mp, "supermutant") {continue}
+				chosen_model = mp
+				// Prefer Lite leather pieces if multiple ARMAs are listed
+				if strings.contains(low_mp, "lite") {break}
+			}
+			if chosen_model != "" {
+				if strings.contains(strings.to_lower(chosen_model, context.temp_allocator), "vault111") {
+					added_suit = true
+				}
+				append(&paths, chosen_model)
+				if len(paths) >= 12 {break}
+			}
+		}
+	}
+	if !added_suit {
+		append(&paths, female ? "meshes/clothes/vault111suit/femalevault111suit.nif" : "meshes/clothes/vault111suit/vault111suit.nif")
+	}
+
+	budget := 20
+	for p in paths {
+		mesh_id, ready := get_or_load_nif_mesh(cache, assets, p, &budget)
+		if !ready || mesh_id == {} {continue}
+		e := core.commands_create(commands)
+		core.commands_add(commands, e, core.Transient{})
+		core.commands_add(commands, e, core.Transform{
+			position = {0, 1.66, 0},
+			rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
+			scale    = {1, 1, 1},
+		})
+		core.commands_add(commands, e, render.Mesh_Renderer{
+			mesh    = mesh_id,
+			shape   = .None,
+			shadows = true,
+		})
+		append(&cache.player_visual_ents, e)
+		append(&cache.spawned_ents, e)
+		fmt.printfln("[f4] player gear: %s", p)
+	}
+	fmt.printfln("[f4] spawned player character visuals: %d equipped meshes (female=%v)", len(cache.player_visual_ents), female)
+}
+
 f4_world_tick :: proc(
 	cache: ^F4_Cache,
 	assets: ^host.Assets,
@@ -764,6 +916,9 @@ f4_world_tick :: proc(
 			len(cache.active_cells), len(cache.pending_lands), len(cache.pending_refs),
 			cache.origin_fo4.x, cache.origin_fo4.y, cache.origin_fo4.z,
 		)
+	}
+	if !cache.player_visual_built {
+		spawn_player_visuals(cache, assets, commands)
 	}
 
 	t0 := ctime.tick_now()

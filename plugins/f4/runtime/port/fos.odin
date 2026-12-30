@@ -23,6 +23,8 @@ FOS_Save :: struct {
 	cell_grid_y:       i32,
 	player_pos:        [3]f32,
 	player_rot:        [3]f32,
+	player_female:     bool,
+	player_ref_ids:    []u32, // unique FormIDs referenced in PlayerRef ChangeForm (equipped gear/items)
 	game_hour:         f32,
 	change_form_count: u32,
 	has_player_loc:    bool,
@@ -108,7 +110,9 @@ fos_parse :: proc(data: []u8, allocator := context.allocator) -> (save: FOS_Save
 
 	// sex (u16), curExp (f32), reqExp (f32), filetime (8B), shotWidth (u32), shotHeight (u32)
 	if pos + 26 > len(data) {return save, false}
-	pos += 18
+	sex_val := fos_rd_u16(data, &pos) or_return
+	save.player_female = sex_val != 0
+	pos += 16
 	shot_w := fos_rd_u32(data, &pos) or_return
 	shot_h := fos_rd_u32(data, &pos) or_return
 	shot_bytes := u64(shot_w) * u64(shot_h) * 4
@@ -272,6 +276,21 @@ fos_parse :: proc(data: []u8, allocator := context.allocator) -> (save: FOS_Save
 						save.player_rot = {rx, ry, rz}
 						save.has_player_rot = true
 					}
+					// Scan PlayerRef ChangeForm for referenced FormIDs (used to resolve equipped ARMO gear)
+					if len(unpacked) > 32 {
+						seen := make(map[u32]bool, 1024, context.temp_allocator)
+						refs := make([dynamic]u32, 0, 1024, allocator)
+						scan_end := min(len(unpacked) - 3, 6000)
+						for i := 27; i < scan_end; i += 1 {
+							fid := fos_decode_ref_id(unpacked[i], unpacked[i+1], unpacked[i+2], form_id_array)
+							if fid >= 0x0001_0000 && fid <= 0x0025_0000 && !seen[fid] {
+								seen[fid] = true
+								append(&refs, fid)
+								if len(refs) >= 4096 {break}
+							}
+						}
+						save.player_ref_ids = refs[:]
+					}
 				}
 				break
 			}
@@ -299,5 +318,6 @@ fos_destroy :: proc(save: ^FOS_Save) {
 	delete(save.game_version, alloc)
 	for p in save.plugins {delete(p, alloc)}
 	delete(save.plugins, alloc)
+	delete(save.player_ref_ids, alloc)
 	save^ = {}
 }

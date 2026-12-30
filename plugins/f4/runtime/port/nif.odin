@@ -439,6 +439,8 @@ parse_trishape :: proc(
 	name_idx, flags, local_xform, ok_av := nr_av_object(&r)
 	if !ok_av {return}
 	if (flags & 0x0001) != 0 {return} // hidden node
+	sname := get_nif_string(h, name_idx)
+	if strings.contains(ascii_to_lower(sname, context.temp_allocator), "editormarker") {return}
 
 	world_xform := nif_transform_mul(parent_xform, local_xform)
 
@@ -602,6 +604,7 @@ walk_nif_block :: proc(
 	h: ^NIF_Parsed_Header,
 	block_idx: int,
 	parent_xform: NIF_Transform,
+	is_root: bool,
 	visited: []bool,
 	out: ^[dynamic]NIF_Shape,
 	allocator := context.allocator,
@@ -618,18 +621,22 @@ walk_nif_block :: proc(
 	if !is_node_type(t) {return}
 
 	r := nif_reader{data = data[h.block_offsets[block_idx] : h.block_offsets[block_idx] + h.block_sizes[block_idx]]}
-	_, flags, local_xform, ok_av := nr_av_object(&r)
+	name_idx, flags, local_xform, ok_av := nr_av_object(&r)
 	if !ok_av {return}
 	if (flags & 0x0001) != 0 {return} // hidden branch
+	nname := get_nif_string(h, name_idx)
+	if strings.contains(ascii_to_lower(nname, context.temp_allocator), "editormarker") {return}
 
-	world_xform := nif_transform_mul(parent_xform, local_xform)
+	// In Creation Engine, the world REFR transform replaces the root NiNode's local transform
+	// (discarding any residual 3ds Max export rotation/offset on block 0).
+	world_xform := is_root ? parent_xform : nif_transform_mul(parent_xform, local_xform)
 	num_children, ok_nc := nr_u32(&r)
 	if !ok_nc || num_children > 4096 {return}
 	for _ in 0 ..< num_children {
 		child_idx, ok_c := nr_i32(&r)
 		if !ok_c {break}
 		if child_idx >= 0 {
-			walk_nif_block(data, h, int(child_idx), world_xform, visited, out, allocator)
+			walk_nif_block(data, h, int(child_idx), world_xform, false, visited, out, allocator)
 		}
 	}
 }
@@ -644,7 +651,7 @@ nif_parse :: proc(data: []u8, allocator := context.allocator) -> (model: NIF_Mod
 
 	visited := make([]bool, len(h.block_offsets), context.temp_allocator)
 	// Walk from root block 0
-	walk_nif_block(data, &h, 0, nif_transform_identity(), visited, &model.shapes, allocator)
+	walk_nif_block(data, &h, 0, nif_transform_identity(), true, visited, &model.shapes, allocator)
 
 	// If root wasn't a standard node or missed unattached trishapes, parse any unvisited trishape
 	if len(model.shapes) == 0 {
