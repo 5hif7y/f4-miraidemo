@@ -213,43 +213,79 @@ decode_xwma_via_ffmpeg :: proc(
 		posix.close(in_pipe[0])
 		posix.close(out_pipe[1])
 
-		// Set stdout non-blocking or interleave write/read to avoid pipe deadlock on large audio files
+		// Set BOTH stdin write-end and stdout read-end non-blocking and multiplex with poll()
+		// so large XWMA files (e.g. mus_maintheme.xwm, radio tracks) never deadlock the pipe buffers.
+		_ = posix.fcntl(in_pipe[1], .SETFL, posix.O_NONBLOCK)
 		_ = posix.fcntl(out_pipe[0], .SETFL, posix.O_NONBLOCK)
-		raw_out := make([dynamic]u8, 0, 65536, context.temp_allocator)
+		raw_out := make([dynamic]u8, 0, 262144)
 		defer delete(raw_out)
-		tmp: [16384]u8
+		tmp: [32768]u8
 
 		written := 0
-		for written < len(xwma_data) {
-			chunk := min(len(xwma_data) - written, 8192)
-			n := posix.write(in_pipe[1], raw_data(xwma_data[written:]), uint(chunk))
-			if n > 0 {
-				written += int(n)
-			} else {
-				break
+		in_open := true
+		out_open := true
+		for in_open || out_open {
+			pfds: [2]posix.pollfd
+			nfds: posix.nfds_t = 0
+			in_idx := -1
+			out_idx := -1
+			if in_open {
+				in_idx = int(nfds)
+				pfds[nfds] = {fd = in_pipe[1], events = {.OUT}}
+				nfds += 1
 			}
-			// Drain any available stdout bytes while feeding stdin
-			for {
-				r := posix.read(out_pipe[0], raw_data(tmp[:]), len(tmp))
-				if r > 0 {
-					append(&raw_out, ..tmp[:int(r)])
+			if out_open {
+				out_idx = int(nfds)
+				pfds[nfds] = {fd = out_pipe[0], events = {.IN}}
+				nfds += 1
+			}
+
+			ready := posix.poll(raw_data(pfds[:]), nfds, 2000)
+			if ready <= 0 {
+				// Timeout or error: abort cleanly instead of hanging forever
+				if ready == 0 {break}
+				continue
+			}
+
+			if in_idx >= 0 && (.OUT in pfds[in_idx].revents || .ERR in pfds[in_idx].revents || .HUP in pfds[in_idx].revents) {
+				if .ERR in pfds[in_idx].revents || .HUP in pfds[in_idx].revents {
+					posix.close(in_pipe[1])
+					in_open = false
 				} else {
-					break
+					for written < len(xwma_data) {
+						chunk := min(len(xwma_data) - written, 16384)
+						n := posix.write(in_pipe[1], raw_data(xwma_data[written:]), uint(chunk))
+						if n > 0 {
+							written += int(n)
+						} else {
+							break
+						}
+					}
+					if written >= len(xwma_data) {
+						posix.close(in_pipe[1])
+						in_open = false
+					}
+				}
+			}
+
+			if out_idx >= 0 && (.IN in pfds[out_idx].revents || .HUP in pfds[out_idx].revents || .ERR in pfds[out_idx].revents) {
+				for {
+					r := posix.read(out_pipe[0], raw_data(tmp[:]), len(tmp))
+					if r > 0 {
+						append(&raw_out, ..tmp[:int(r)])
+					} else if r == 0 {
+						out_open = false
+						break
+					} else {
+						break
+					}
+				}
+				if .ERR in pfds[out_idx].revents {
+					out_open = false
 				}
 			}
 		}
-		posix.close(in_pipe[1])
-
-		// Switch stdout back to blocking to drain remaining decoded PCM until EOF
-		_ = posix.fcntl(out_pipe[0], .SETFL, 0)
-		for {
-			r := posix.read(out_pipe[0], raw_data(tmp[:]), len(tmp))
-			if r > 0 {
-				append(&raw_out, ..tmp[:int(r)])
-			} else {
-				break
-			}
-		}
+		if in_open {posix.close(in_pipe[1])}
 		posix.close(out_pipe[0])
 
 		status: i32

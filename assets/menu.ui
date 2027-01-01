@@ -10,7 +10,7 @@
     "pip_panel": "#071f0ee8",
     "pip_ink": "#031006ff",
     "scrim": "#02080490",
-    "intro_bg": "#020503ff",
+    "intro_bg": "#020503c8",
     "fo4_white": "#eef6eeff",
     "fo4_gold": "#ffd866ff"
   },
@@ -73,7 +73,7 @@
       "fill": "#02060452",
       "padding": [56, 48],
       "direction": "column",
-      "align_x": "end",
+      "align_x": "start",
       "align_y": "end",
       "gap": 18
     },
@@ -237,7 +237,7 @@
                     }
                   ]
                 },
-                {"name": "btn_skip_intro", "kind": "Button", "style": "skip_btn", "text": "PRESS ENTER OR CLICK TO SKIP", "flags": ["Focus_First"], "set": {"F4_Menu.action": "SkipIntro"}}
+                {"name": "btn_skip_intro", "kind": "Button", "style": "skip_btn", "text": "PRESS ENTER, SPACE OR CLICK TO SKIP", "flags": ["Focus_First"], "set": {"F4_Menu.action": "SkipIntro"}}
               ]
             },
             {

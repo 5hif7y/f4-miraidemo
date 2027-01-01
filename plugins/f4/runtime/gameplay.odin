@@ -295,6 +295,8 @@ f4_gameplay_tick :: proc(
 	move_in: inp.Input_Of(inp.Move_Action),
 	look_in: inp.Input_Of(inp.Look_Action),
 	actions: ^F4_Action_Queue,
+	menu: core.Ref(F4_Menu),
+	pipboy: core.Ref(F4_PipBoy),
 	hud: ^F4_HUD,
 	m: ^mixer.Mixer,
 	time: core.Time,
@@ -306,6 +308,31 @@ f4_gameplay_tick :: proc(
 	spawn_pending_npcs(cache, commands)
 
 	dt := f32(time.dt)
+
+	// While Main Menu, Pause Menu, or Pip-Boy is open, freeze gameplay simulation
+	// (world streaming in f4_bootstrap continues so the Commonwealth loads live behind the Main Menu).
+	ui_open := (menu.ptr != nil && menu.ptr.open) || (pipboy.ptr != nil && pipboy.ptr.open)
+	if ui_open {
+		if actions != nil {actions^ = {}}
+		if cache.in_frontend && cameras != nil {
+			// Gentle cinematic orbit over the live Commonwealth behind the Intro / Main Menu
+			cache.anim_time += dt
+			angle := cache.anim_time * 0.08
+			cam_pos := [3]f32{math.sin(angle) * 14.0, 5.5, math.cos(angle) * 14.0}
+			yaw := angle
+			pitch := f32(-0.18)
+			cam_rot := look_quat(yaw, pitch)
+			cit := core.rows(cameras)
+			for ce, _ in core.each(&cit) {
+				if ctr := core.edit(transforms, ce); ctr != nil {
+					ctr.position = cam_pos
+					ctr.rotation = cam_rot
+				}
+				break
+			}
+		}
+		return
+	}
 
 	// Consume queued game actions
 	act: F4_Action_Queue

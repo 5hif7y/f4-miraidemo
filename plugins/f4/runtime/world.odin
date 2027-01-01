@@ -1082,8 +1082,6 @@ ensure_default_scene_rig :: proc(
 			asset = pb_id,
 			order = 10,
 			input = .Modal,
-			back  = true,
-			pause = true,
 		})
 	}
 	if menu_id, mok := base.asset_id_parse(F4_MENU_UI_HEX); mok {
@@ -1093,8 +1091,6 @@ ensure_default_scene_rig :: proc(
 			asset = menu_id,
 			order = 20,
 			input = .Modal,
-			back  = true,
-			pause = true,
 		})
 	}
 

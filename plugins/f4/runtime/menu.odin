@@ -5,6 +5,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:sort"
 import "core:strings"
+import otime "core:time"
 import mixer "mirai:audio"
 import "mirai:core"
 import gui "mirai:engine/gui"
@@ -129,7 +130,7 @@ g_ui_env_applied: bool
 @(private="file")
 g_frontend_booted: bool
 @(private="file")
-g_intro_elapsed: f32
+g_intro_start_tick: otime.Tick
 @(private="file")
 g_intro_audio_started: bool
 @(private="file")
@@ -436,23 +437,30 @@ f4_ui_controller :: proc(
 			menu.mode = 0 // Intro
 			menu.intro_phase = 0
 			menu.page = 0
-			g_intro_elapsed = 0
+			g_intro_start_tick = otime.tick_now()
 			start_intro_audio(cache, m)
 		}
 	}
 
-	// Advance Intro sequence (Bethesda Game Studios -> Fallout 4 Please Stand By -> Main Menu)
+	// Advance Intro sequence using real wall-clock time (Bethesda Game Studios -> Fallout 4 Please Stand By -> Main Menu)
 	if menu.open && menu.mode == 0 {
-		dt := time.dt > 0 && time.dt < 0.25 ? time.dt : f32(1.0 / 60.0)
-		g_intro_elapsed += dt
-		if g_intro_elapsed < 4.5 {
-			menu.intro_phase = 0
-		} else if g_intro_elapsed < 9.5 {
-			menu.intro_phase = 1
-		} else {
+		elapsed := f32(otime.duration_seconds(otime.tick_since(g_intro_start_tick)))
+		// Allow skipping intro immediately with Enter, Space, Escape, or Left Mouse Click
+		skip_now := false
+		if app != nil && app.platform != nil {
+			pf := platform.input_frame(app.platform)
+			if .Enter in pf.keys_pressed || .Space in pf.keys_pressed || .Escape in pf.keys_pressed || .Left in pf.mouse_pressed {
+				skip_now = true
+			}
+		}
+		if skip_now || elapsed >= 9.5 {
 			menu.mode = 1
 			menu.page = 0
 			start_main_theme(cache, m)
+		} else if elapsed < 4.5 {
+			menu.intro_phase = 0
+		} else {
+			menu.intro_phase = 1
 		}
 	}
 
