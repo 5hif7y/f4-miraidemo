@@ -327,17 +327,34 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 }
 
 @(private="file")
+resolve_material_swap :: proc(cache: ^F4_Cache, mswp_id: u32) -> []port.Material_Swap_Entry {
+	if mswp_id == 0 {return nil}
+	if cached, ok := cache.mswp_cache[mswp_id]; ok {return cached}
+	ents: []port.Material_Swap_Entry
+	if rec, rok := port.esm_find_by_id(&cache.esm, mswp_id); rok && rec.kind == port.TAG_MSWP {
+		scratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
+		if decoded, dok := port.esm_decode_mswp(&cache.esm, rec, &scratch); dok {
+			ents = decoded
+		}
+	}
+	cache.mswp_cache[mswp_id] = ents
+	return ents
+}
+
+@(private="file")
 get_or_load_nif_mesh :: proc(
 	cache: ^F4_Cache,
 	assets: ^host.Assets,
 	model_path: string,
 	budget_left: ^int,
+	mswp_id: u32 = 0,
 ) -> (id: base.Asset_Id, ready: bool) {
 	norm := port.normalize_path(model_path, context.temp_allocator)
 	if !strings.has_prefix(norm, "meshes/") {
 		norm = fmt.tprintf("meshes/%s", norm)
 	}
-	if existing, known := cache.mesh_ids[norm]; known {
+	cache_key := mswp_id != 0 ? fmt.tprintf("%s#mswp:%08x", norm, mswp_id) : norm
+	if existing, known := cache.mesh_ids[cache_key]; known {
 		return existing, true
 	}
 	if budget_left^ <= 0 {return {}, false}
@@ -345,15 +362,17 @@ get_or_load_nif_mesh :: proc(
 
 	raw, rok := port.vfs_read(&cache.vfs, norm, context.temp_allocator)
 	if !rok {
-		cache.mesh_ids[strings.clone(norm)] = {}
+		cache.mesh_ids[strings.clone(cache_key)] = {}
 		return {}, true
 	}
 
 	mdl, mok := port.nif_parse(raw, context.temp_allocator)
 	if !mok || len(mdl.shapes) == 0 {
-		cache.mesh_ids[strings.clone(norm)] = {}
+		cache.mesh_ids[strings.clone(cache_key)] = {}
 		return {}, true
 	}
+
+	swaps := resolve_material_swap(cache, mswp_id)
 
 	// Merge shapes into a single multi-slot Mirai geom.Mesh (capped at MESH_MAX_SLOTS).
 	total_v, total_i := 0, 0
@@ -362,7 +381,7 @@ get_or_load_nif_mesh :: proc(
 		total_i += len(s.indices)
 	}
 	if total_v == 0 || total_i < 3 {
-		cache.mesh_ids[strings.clone(norm)] = {}
+		cache.mesh_ids[strings.clone(cache_key)] = {}
 		return {}, true
 	}
 
@@ -375,10 +394,19 @@ get_or_load_nif_mesh :: proc(
 	slot_mats := make([dynamic]base.Asset_Id, 0, min(len(mdl.shapes), asset.MESH_MAX_SLOTS), context.temp_allocator)
 	v_off := 0
 	for s in mdl.shapes {
+		eff_shape := s
+		if len(swaps) > 0 && eff_shape.material_path != "" {
+			for sw in swaps {
+				if eff_shape.material_path == sw.original_path || strings.has_suffix(eff_shape.material_path, sw.original_path) {
+					eff_shape.material_path = sw.replacement_path
+					break
+				}
+			}
+		}
 		slot := u32(0)
 		if len(slot_mats) < asset.MESH_MAX_SLOTS {
 			slot = u32(len(slot_mats))
-			append(&slot_mats, get_or_load_material(cache, assets, s))
+			append(&slot_mats, get_or_load_material(cache, assets, eff_shape))
 		} else {
 			slot = u32(asset.MESH_MAX_SLOTS - 1)
 		}
@@ -402,7 +430,7 @@ get_or_load_nif_mesh :: proc(
 		v_off += len(s.positions)
 	}
 	if len(idx) < 3 {
-		cache.mesh_ids[strings.clone(norm)] = {}
+		cache.mesh_ids[strings.clone(cache_key)] = {}
 		return {}, true
 	}
 
@@ -417,7 +445,7 @@ get_or_load_nif_mesh :: proc(
 	opts := host.Mesh_Generate_Options{
 		no_lods   = true,
 		collision = collide,
-		label     = norm,
+		label     = cache_key,
 	}
 	made, ok := host.assets_mesh_generate(assets, m, slot_mats[:], nil, opts)
 	if ok {
@@ -425,7 +453,7 @@ get_or_load_nif_mesh :: proc(
 	} else {
 		made = {}
 	}
-	cache.mesh_ids[strings.clone(norm)] = made
+	cache.mesh_ids[strings.clone(cache_key)] = made
 	return made, true
 }
 
@@ -757,6 +785,28 @@ ensure_default_scene_rig :: proc(
 		sun_cfg.illuminance = 55000.0
 	}
 
+	// Blend authentic ESM WTHR NAM0 sky & sun tint when savefile specifies an active Weather FormID
+	if cache.has_fos && cache.fos.weather_id != 0 {
+		if wrec, wok := port.esm_find_by_id(&cache.esm, cache.fos.weather_id); wok && wrec.kind == port.TAG_WTHR {
+			wscratch := make([dynamic]u8, 0, 2048, context.temp_allocator)
+			if wd, dok := port.esm_decode_wthr(&cache.esm, wrec, &wscratch); dok {
+				// Pick time-of-day slot: 0=Sunrise, 1=Day, 2=Sunset, 3=Night
+				tod := 1
+				if hour >= 5.0 && hour < 8.5 {tod = 0} else if hour >= 18.0 && hour <= 21.5 {tod = 2} else if hour > 21.5 || hour < 5.0 {tod = 3}
+				w_sun := wd.sun_color[tod]
+				w_sky := wd.sky_upper[tod]
+				if linalg.length2(w_sun) > 0.02 {
+					sun_cfg.color = linalg.lerp(sun_cfg.color, w_sun, f32(0.45))
+				}
+				if linalg.length2(w_sky) > 0.02 {
+					sky_cfg.tint = linalg.lerp(sky_cfg.tint, w_sky, f32(0.45))
+				}
+				fmt.printfln("[f4] applied ESM WTHR 0x%08x (%s, tod=%d) sun=(%.2f,%.2f,%.2f) sky=(%.2f,%.2f,%.2f)",
+					wrec.form_id, wrec.edid, tod, w_sun.x, w_sun.y, w_sun.z, w_sky.x, w_sky.y, w_sky.z)
+			}
+		}
+	}
+
 	q := linalg.quaternion_angle_axis_f32(sun_yaw, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(sun_pitch, {1, 0, 0})
 	sun_rot: mm.Quat
 	sun_rot.x, sun_rot.y, sun_rot.z, sun_rot.w = q.x, q.y, q.z, q.w
@@ -942,6 +992,45 @@ spawn_player_visuals :: proc(
 		fmt.printfln("[f4] player gear: %s (skinned=%v, bones=%d)", p, skinned, len(bones))
 	}
 	fmt.printfln("[f4] spawned player character visuals: %d equipped meshes (female=%v, skinned=%d)", len(cache.player_visual_ents), female, len(cache.player_skins))
+
+	// Spawn 3D equipped weapon mesh(es) from .fos-detected WEAP record (resolving modular OBTS OMODs or direct MODL)
+	if cache.equipped_weapon_id != 0 && cache.weapon_bone_idx >= 0 {
+		if wrec, wok := port.esm_find_by_id(&cache.esm, cache.equipped_weapon_id); wok && wrec.kind == port.TAG_WEAP {
+			wpn_models := make([dynamic]string, 0, 8, context.temp_allocator)
+			wscratch := make([dynamic]u8, 0, 4096, context.temp_allocator)
+			if omods, ook := port.esm_decode_weap_default_omods(&cache.esm, wrec, &wscratch, context.temp_allocator); ook {
+				for oid in omods {
+					if orec, orok := port.esm_find_by_id(&cache.esm, oid); orok && orec.model_path != "" {
+						append(&wpn_models, orec.model_path)
+					}
+				}
+			}
+			if len(wpn_models) == 0 && wrec.model_path != "" {
+				append(&wpn_models, wrec.model_path)
+			}
+			wbudget := 16
+			for mp in wpn_models {
+				mid, ready := get_or_load_nif_mesh(cache, assets, mp, &wbudget)
+				if !ready || mid == {} {continue}
+				we := core.commands_create(commands)
+				core.commands_add(commands, we, core.Transient{})
+				core.commands_add(commands, we, core.Transform{
+					position = {0, 1.3, 0},
+					rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
+					scale    = {1, 1, 1},
+				})
+				core.commands_add(commands, we, render.Mesh_Renderer{
+					mesh    = mid,
+					shape   = .None,
+					shadows = true,
+				})
+				append(&cache.weapon_ents, we)
+				append(&cache.spawned_ents, we)
+			}
+			fmt.printfln("[f4] spawned equipped weapon '%s' (0x%08x): %d NIF parts attached to Weapon bone #%d",
+				cache.equipped_weapon_name, cache.equipped_weapon_id, len(cache.weapon_ents), cache.weapon_bone_idx)
+		}
+	}
 }
 
 f4_world_tick :: proc(
@@ -1032,7 +1121,7 @@ f4_world_tick :: proc(
 			continue
 		}
 
-		mesh_id, ready := get_or_load_nif_mesh(cache, assets, base_rec.model_path, &mesh_budget)
+		mesh_id, ready := get_or_load_nif_mesh(cache, assets, base_rec.model_path, &mesh_budget, ref.material_swap_id)
 		if !ready {
 			misses += 1
 			i -= 1

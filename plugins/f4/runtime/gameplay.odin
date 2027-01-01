@@ -373,6 +373,8 @@ f4_gameplay_tick :: proc(
 		if tr, ok := core.get(transforms, pe); ok {
 			player_pos = tr.position
 		}
+		cache.player_world_pos = player_pos
+		cache.player_world_yaw = p.yaw
 		eye := player_pos + {0, PLAYER_EYE_HEIGHT, 0}
 		dir := look_direction(p.yaw, p.pitch)
 		cam_rot := look_quat(p.yaw, p.pitch)

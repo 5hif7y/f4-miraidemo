@@ -11,6 +11,7 @@ import "mirai:host"
 import gpu "mirai:render"
 import "mirai:std/base"
 import mg "mirai:std/geom"
+import mm "mirai:std/math"
 import port "project:plugins/f4/runtime/port"
 
 F4_Skin_Bone_Ref :: struct {
@@ -55,6 +56,14 @@ f4_ensure_player_skeleton :: proc(cache: ^F4_Cache) -> bool {
 		return false
 	}
 	cache.skeleton = sk
+	cache.weapon_bone_idx = -1
+	for b, bi in sk.bones {
+		low := strings.to_lower(b.name, context.temp_allocator)
+		if low == "weapon" {
+			cache.weapon_bone_idx = i32(bi)
+			break
+		}
+	}
 
 	// Load Havok skeleton.hkx and core 3rd-person HKX animations from Fallout4 - Animations.ba2
 	if hsk_raw, hok := port.vfs_read(&cache.vfs, "meshes/actors/character/characterassets/skeleton.hkx", context.temp_allocator); hok {
@@ -109,6 +118,12 @@ f4_ensure_player_skeleton :: proc(cache: ^F4_Cache) -> bool {
 						cache.equipped_weapon_id = fid
 						cache.weapon_drawn = true
 						wpn_edid = rec.edid
+						delete(cache.equipped_weapon_name)
+						wname := rec.edid
+						if rec.full_id != 0 {
+							if s, sok := port.strings_lookup(&cache.strings, rec.full_id); sok && s != "" {wname = s}
+						}
+						cache.equipped_weapon_name = strings.clone(wname)
 						// Select authentic Fallout 4 weapon grip animset matching weapon class
 						if strings.contains(low, "shotgun") || strings.contains(low, "rifle") || strings.contains(low, "musket") || strings.contains(low, "submachine") {
 							wpn_anim_dir = "meshes/actors/character/animations/weapon/gripriflestraight/player"
@@ -332,6 +347,17 @@ nlerp_quat :: proc(a, b: quaternion128, t: f32) -> quaternion128 {
 	return 1
 }
 
+// Converts a FO4 Z-up 3x3 rotation matrix to a Mirai Y-up quaternion via P * R * P^T.
+@(private="file")
+fo4_rot3_to_mirai_quat :: proc(r: matrix[3, 3]f32) -> quaternion128 {
+	m := matrix[3, 3]f32{
+		 r[0, 0],  r[0, 2], -r[0, 1],
+		 r[2, 0],  r[2, 2], -r[2, 1],
+		-r[1, 0], -r[1, 2],  r[1, 1],
+	}
+	return linalg.quaternion_from_matrix3_f32(m)
+}
+
 // Evaluates real Fallout 4 Havok .hkx spline-compressed animations (posea_idle1.hkx, walkforward.hkx,
 // runforward.hkx) on skeleton.hkx -> skeleton.nif and uploads GPU skinning palettes to Mirai.
 @(step="frame")
@@ -340,6 +366,7 @@ f4_player_animate :: proc(
 	cache: ^F4_Cache,
 	assets: ^host.Assets,
 	posed: ^render.Posed_Meshes,
+	transforms: ^core.Table(core.Transform),
 	menu: core.Ref(F4_Menu),
 	time: core.Time,
 ) {
@@ -462,5 +489,25 @@ f4_player_animate :: proc(
 			append(&palette, fo4_skin_to_mirai_mat4(m_r, m_t))
 		}
 		_ = render.skin_update(app.renderer, entry.pose, palette[:])
+	}
+
+	// Drive attached 3D equipped weapon mesh(es) directly from the animated Weapon bone of skeleton.nif
+	if transforms != nil && len(cache.weapon_ents) > 0 && cache.weapon_bone_idx >= 0 && int(cache.weapon_bone_idx) < nb {
+		wi := int(cache.weapon_bone_idx)
+		wpn_local_pos := fo4_to_mirai_vec(anim_pos[wi]) * FO4_TO_METERS
+		wpn_local_rot := fo4_rot3_to_mirai_quat(anim_rot[wi])
+		pyq := linalg.quaternion_angle_axis_f32(cache.player_world_yaw, {0, 1, 0})
+		wpos := cache.player_world_pos + linalg.quaternion128_mul_vector3(pyq, wpn_local_pos)
+		wq := pyq * wpn_local_rot
+		wrot: mm.Quat
+		wrot.x, wrot.y, wrot.z, wrot.w = wq.x, wq.y, wq.z, wq.w
+		wscale := (cache.third_person && cache.weapon_drawn) ? [3]f32{1, 1, 1} : [3]f32{0, 0, 0}
+		for we in cache.weapon_ents {
+			if wtr := core.edit(transforms, we); wtr != nil {
+				wtr.position = wpos
+				wtr.rotation = wrot
+				wtr.scale = wscale
+			}
+		}
 	}
 }

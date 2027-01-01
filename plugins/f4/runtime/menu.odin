@@ -200,6 +200,7 @@ reload_world_at_target :: proc(cache: ^F4_Cache, commands: core.Commands, player
 	}
 	clear(&cache.spawned_ents)
 	clear(&cache.player_visual_ents)
+	clear(&cache.weapon_ents)
 	f4_player_skins_free(cache)
 	clear(&cache.active_cells)
 	clear(&cache.pending_refs)
@@ -441,10 +442,23 @@ f4_ui_controller :: proc(
 	base.text_set(pipboy.loc_text[:], strings.to_upper(loc_name, context.temp_allocator))
 	base.text_set(pipboy.time_text[:], fmt.tprintf("%02d:%02d  (2287)", hh, mm_min))
 	base.text_set(pipboy.special_text[:], "S 5   P 5   E 4   C 6   I 6   A 5   L 4")
-	base.text_set(pipboy.gear_summary[:], fmt.tprintf("%d EQUIPPED MESHES (VAULT 111 SUIT + LEATHER ARMOR)", len(cache.player_visual_ents)))
+	wpn_lbl := cache.equipped_weapon_name != "" ? strings.to_upper(cache.equipped_weapon_name, context.temp_allocator) : "UNARMED"
+	base.text_set(pipboy.gear_summary[:], fmt.tprintf("WEAPON: %s  |  %d EQUIPPED MESHES", wpn_lbl, len(cache.player_visual_ents) + len(cache.weapon_ents)))
 	base.text_set(pipboy.coords_text[:], fmt.tprintf("FO4 POS: (%.0f, %.0f, %.0f)", cache.origin_fo4.x, cache.origin_fo4.y, cache.origin_fo4.z))
 	base.text_set(pipboy.cell_text[:], fmt.tprintf("EXTERIOR CELL: (%d, %d)   ACTIVE CELLS: %d", cache.center_gx, cache.center_gy, len(cache.active_cells)))
-	base.text_set(pipboy.world_stats[:], fmt.tprintf("WORLD: %d REFS  |  %d MESHES  |  %d LANDS", cache.refs_spawned, cache.meshes_built, cache.lands_built))
+	if cache.has_fos && len(cache.fos.misc_stats) > 0 {
+		locs, kills, quests: i32
+		for ms in cache.fos.misc_stats {
+			switch ms.name {
+			case "Locations Discovered": locs = ms.value
+			case "People Killed", "Creatures Killed": kills += ms.value
+			case "Quests Completed": quests = ms.value
+			}
+		}
+		base.text_set(pipboy.world_stats[:], fmt.tprintf("SAVE STATS: %d LOCS  |  %d KILLS  |  %d QUESTS  |  %d REFS", locs, kills, quests, cache.refs_spawned))
+	} else {
+		base.text_set(pipboy.world_stats[:], fmt.tprintf("WORLD: %d REFS  |  %d MESHES  |  %d LANDS", cache.refs_spawned, cache.meshes_built, cache.lands_built))
+	}
 	switch g_radio_channel {
 	case 1:  base.text_set(pipboy.radio_status[:], "SIGNAL: DIAMOND CITY RADIO (ON AIR)")
 	case 2:  base.text_set(pipboy.radio_status[:], "SIGNAL: CLASSICAL RADIO (ON AIR)")

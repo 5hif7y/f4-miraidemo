@@ -48,9 +48,11 @@ F4_Cache :: struct {
 	pending_lands:       [dynamic]u32, // indices into esm.lands waiting to build
 	spawned_ents:        [dynamic]core.Entity,
 	player_visual_ents:  [dynamic]core.Entity,
+	weapon_ents:         [dynamic]core.Entity,
 	player_skins:        [dynamic]F4_Player_Skin_Entry,
 	skeleton:            port.NIF_Skeleton,
 	skeleton_loaded:     bool,
+	weapon_bone_idx:     i32,
 	hkx_skel:            port.HKX_Skeleton,
 	nif_to_hkx:          []i32,
 	anim_idle:           port.HKX_Animation,
@@ -59,13 +61,17 @@ F4_Cache :: struct {
 	anim_wpn_idle:       port.HKX_Animation,
 	anim_wpn_walk:       port.HKX_Animation,
 	anim_wpn_run:        port.HKX_Animation,
-	equipped_weapon_id:  u32,
-	weapon_drawn:        bool,
-	anim_time:           f32,
-	walk_phase:          f32,
-	player_speed:        f32,
-	fire_anim:           f32,
-	save_paths:          [5]string,
+	equipped_weapon_id:   u32,
+	equipped_weapon_name: string,
+	weapon_drawn:         bool,
+	player_world_pos:     [3]f32,
+	player_world_yaw:     f32,
+	anim_time:            f32,
+	walk_phase:           f32,
+	player_speed:         f32,
+	fire_anim:            f32,
+	save_paths:           [5]string,
+	mswp_cache:           map[u32][]port.Material_Swap_Entry,
 	tex_ids:        map[string]base.Asset_Id,
 	mat_ids:        map[string]base.Asset_Id,
 	mesh_ids:       map[string]base.Asset_Id,
@@ -89,6 +95,16 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.pending_lands)
 	delete(cache.spawned_ents)
 	delete(cache.player_visual_ents)
+	delete(cache.weapon_ents)
+	delete(cache.equipped_weapon_name)
+	for _, ents in cache.mswp_cache {
+		for e in ents {
+			delete(e.original_path)
+			delete(e.replacement_path)
+		}
+		delete(ents)
+	}
+	delete(cache.mswp_cache)
 	f4_player_skins_free(cache)
 	port.nif_skeleton_destroy(&cache.skeleton)
 	port.hkx_skeleton_destroy(&cache.hkx_skel)

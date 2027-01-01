@@ -1009,3 +1009,42 @@ esm_decode_cell_lighting :: proc(store: ^Form_Store, rec: Form_Record, scratch: 
 	}
 	return cl, cl.has_lighting || cl.has_water || cl.lighting_template != 0
 }
+
+TAG_OBTS :: FourCC{'O', 'B', 'T', 'S'}
+
+// Extracts the default OMOD FormIDs from a modular WEAP record's OBTS (Object Template) subrecords.
+esm_decode_weap_default_omods :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (omods: []u32, ok: bool) {
+	if rec.kind != TAG_WEAP {return nil, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	best := make([dynamic]u32, 0, 8, allocator)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag != TAG_OBTS || len(sdata) < 18 {continue}
+		inc_count := int(get_u32le(sdata, 0))
+		if inc_count <= 0 || inc_count > 32 {continue}
+		is_default := sdata[14] != 0
+		kw_count := int(sdata[15])
+		off := 18 + kw_count * 4
+		if off + inc_count * 7 > len(sdata) {continue}
+		if is_default || len(best) == 0 {
+			clear(&best)
+			for i in 0 ..< inc_count {
+				fid := get_u32le(sdata, off + i * 7)
+				if fid != 0 {append(&best, fid)}
+			}
+			if is_default {break}
+		}
+	}
+	if len(best) == 0 {
+		delete(best)
+		return nil, false
+	}
+	return best[:], true
+}
