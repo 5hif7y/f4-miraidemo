@@ -238,6 +238,10 @@ reload_world_at_target :: proc(cache: ^F4_Cache, commands: core.Commands, player
 		core.commands_destroy(commands, e)
 	}
 	clear(&cache.spawned_ents)
+	for e in cache.rig_ents {
+		core.commands_destroy(commands, e)
+	}
+	clear(&cache.rig_ents)
 	clear(&cache.player_visual_ents)
 	clear(&cache.weapon_ents)
 	f4_player_skins_free(cache)

@@ -28,9 +28,9 @@ BURST_NEW_MESHES_PER_TICK :: 12
 BURST_REF_THRESHOLD :: 1800
 MAX_INITIAL_REFS :: 1800
 MAX_SPAWN_REFS_PER_TICK :: 96
-MAX_LANDS_PER_TICK :: 2
+MAX_LANDS_PER_TICK :: 6
 MAX_LODS_PER_TICK :: 2
-MAX_MESH_COLLIDERS :: 256
+MAX_MESH_COLLIDERS :: 1024
 MAX_POINT_LIGHTS :: 24
 SHADOW_CAST_DIST_SQ :: f32(45.0 * 45.0)
 LIGHT_SPAWN_DIST_SQ :: f32(55.0 * 55.0)
@@ -61,7 +61,12 @@ wants_mesh_collider :: proc(norm_path: string) -> bool {
 		strings.contains(norm_path, "/fx/") ||
 		strings.contains(norm_path, "/decal") ||
 		strings.contains(norm_path, "/markers/") ||
-		strings.contains(norm_path, "/effects/") {
+		strings.contains(norm_path, "/effects/") ||
+		strings.contains(norm_path, "/clutter/") ||
+		strings.contains(norm_path, "/trash/") ||
+		strings.contains(norm_path, "/vines/") ||
+		strings.contains(norm_path, "/shrub") ||
+		strings.contains(norm_path, "/bush") {
 		return false
 	}
 	return strings.has_prefix(norm_path, "meshes/architecture/") ||
@@ -809,14 +814,26 @@ select_initial_world :: proc(
 		}
 	}
 
-	// Queue LAND chunks for active + seam cells and estimate terrain height at origin
+	// Queue LAND chunks for active + seam cells (sorted closest-first so ground under feet builds immediately)
+	Land_Dist :: struct {
+		idx: u32,
+		d2:  f32,
+	}
+	land_dists := make([dynamic]Land_Dist, 0, 64, context.temp_allocator)
 	origin_z_sum := f32(0)
 	origin_z_cnt := 0
 	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
 	heights: [port.LAND_GRID_SIZE * port.LAND_GRID_SIZE]f32
 	for land, li in cache.esm.lands {
 		if land.cell_id not_in land_set {continue}
-		append(&cache.pending_lands, u32(li))
+		d2 := f32(9999.0)
+		if ci, cok := cache.esm.cell_by_id[land.cell_id]; cok {
+			c := cache.esm.cells[ci]
+			dx := f32(c.grid_x - cache.center_gx)
+			dy := f32(c.grid_y - cache.center_gy)
+			d2 = dx * dx + dy * dy
+		}
+		append(&land_dists, Land_Dist{idx = u32(li), d2 = d2})
 		if land.cell_id == target_cell.form_id {
 			if port.esm_decode_land_heights(&cache.esm, land, &heights, &scratch) {
 				mid := (port.LAND_GRID_SIZE / 2) * port.LAND_GRID_SIZE + (port.LAND_GRID_SIZE / 2)
@@ -824,6 +841,11 @@ select_initial_world :: proc(
 				origin_z_cnt += 1
 			}
 		}
+	}
+	// Sort descending so pop() builds the closest LAND chunks first (under the player's feet).
+	slice.sort_by(land_dists[:], proc(a, b: Land_Dist) -> bool {return a.d2 > b.d2})
+	for ld in land_dists {
+		append(&cache.pending_lands, ld.idx)
 	}
 	if origin_z_cnt > 0 {
 		cache.origin_fo4.z = origin_z_sum / f32(origin_z_cnt)
@@ -1046,6 +1068,12 @@ ensure_default_scene_rig :: proc(
 	sun_rot: mm.Quat
 	sun_rot.x, sun_rot.y, sun_rot.z, sun_rot.w = q.x, q.y, q.z, q.w
 
+	// Replace any previous rig entities (Sun, Sky, View_Volume) so reloading a save never duplicates them.
+	for re in cache.rig_ents {
+		core.commands_destroy(commands, re)
+	}
+	clear(&cache.rig_ents)
+
 	// Replace any scene-default Sun entity with our GameHour-driven Sun.
 	if suns != nil && core.count(suns) > 0 {
 		sit := core.rows(suns)
@@ -1061,37 +1089,44 @@ ensure_default_scene_rig :: proc(
 		scale    = {1, 1, 1},
 	})
 	core.commands_add(commands, e_sun, sun_cfg)
+	append(&cache.rig_ents, e_sun)
 
 	e_sky := core.commands_create(commands)
 	core.commands_add(commands, e_sky, core.Transient{})
 	core.commands_add(commands, e_sky, sky_cfg)
+	append(&cache.rig_ents, e_sky)
 
 	e_vol := core.commands_create(commands)
 	core.commands_add(commands, e_vol, core.Transient{})
 	core.commands_add(commands, e_vol, view_vol)
+	append(&cache.rig_ents, e_vol)
 
-	if hud_id, hok := base.asset_id_parse(F4_HUD_UI_HEX); hok {
-		e_hud := core.commands_create(commands)
-		core.commands_add(commands, e_hud, core.Transient{})
-		core.commands_add(commands, e_hud, gui.UI_Screen{asset = hud_id})
-	}
-	if pb_id, pok := base.asset_id_parse(F4_PIPBOY_UI_HEX); pok {
-		e_pb := core.commands_create(commands)
-		core.commands_add(commands, e_pb, core.Transient{})
-		core.commands_add(commands, e_pb, gui.UI_Screen{
-			asset = pb_id,
-			order = 10,
-			input = .Modal,
-		})
-	}
-	if menu_id, mok := base.asset_id_parse(F4_MENU_UI_HEX); mok {
-		e_menu := core.commands_create(commands)
-		core.commands_add(commands, e_menu, core.Transient{})
-		core.commands_add(commands, e_menu, gui.UI_Screen{
-			asset = menu_id,
-			order = 20,
-			input = .Modal,
-		})
+	// Create persistent UI_Screen entities once; reloading a save must never duplicate them.
+	if !cache.ui_screens_created {
+		cache.ui_screens_created = true
+		if hud_id, hok := base.asset_id_parse(F4_HUD_UI_HEX); hok {
+			e_hud := core.commands_create(commands)
+			core.commands_add(commands, e_hud, core.Transient{})
+			core.commands_add(commands, e_hud, gui.UI_Screen{asset = hud_id})
+		}
+		if pb_id, pok := base.asset_id_parse(F4_PIPBOY_UI_HEX); pok {
+			e_pb := core.commands_create(commands)
+			core.commands_add(commands, e_pb, core.Transient{})
+			core.commands_add(commands, e_pb, gui.UI_Screen{
+				asset = pb_id,
+				order = 10,
+				input = .Modal,
+			})
+		}
+		if menu_id, mok := base.asset_id_parse(F4_MENU_UI_HEX); mok {
+			e_menu := core.commands_create(commands)
+			core.commands_add(commands, e_menu, core.Transient{})
+			core.commands_add(commands, e_menu, gui.UI_Screen{
+				asset = menu_id,
+				order = 20,
+				input = .Modal,
+			})
+		}
 	}
 
 	// Replace any scene-default Camera entity so FOV matches Fallout 4 (~52 deg vertical = 80 deg horizontal at 16:9).

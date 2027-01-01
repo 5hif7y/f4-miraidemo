@@ -40,6 +40,7 @@ F4_Cache :: struct {
 	// World streaming & GPU asset caches
 	world_ready:         bool,
 	in_frontend:         bool,
+	ui_screens_created:  bool,
 	player_spawned:      bool,
 	player_visual_built: bool,
 	third_person:        bool,
@@ -56,6 +57,7 @@ F4_Cache :: struct {
 	pending_lods:        [dynamic]F4_LOD_Request, // distant .btr/.bto LOD chunks
 	fos_disabled_refs:   map[u32]bool, // REFR FormIDs disabled/deleted in .fos ChangeForms
 	spawned_ents:        [dynamic]core.Entity,
+	rig_ents:            [dynamic]core.Entity,
 	player_visual_ents:  [dynamic]core.Entity,
 	weapon_ents:         [dynamic]core.Entity,
 	player_skins:        [dynamic]F4_Player_Skin_Entry,
@@ -117,6 +119,7 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.pending_lods)
 	delete(cache.fos_disabled_refs)
 	delete(cache.spawned_ents)
+	delete(cache.rig_ents)
 	delete(cache.player_visual_ents)
 	delete(cache.weapon_ents)
 	delete(cache.equipped_weapon_name)
