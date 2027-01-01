@@ -67,6 +67,12 @@ TAG_SNAM :: FourCC{'S', 'N', 'A', 'M'}
 TAG_OMOD :: FourCC{'O', 'M', 'O', 'D'}
 TAG_SCOL :: FourCC{'S', 'C', 'O', 'L'}
 TAG_ONAM :: FourCC{'O', 'N', 'A', 'M'}
+TAG_LTEX :: FourCC{'L', 'T', 'E', 'X'}
+TAG_TXST :: FourCC{'T', 'X', 'S', 'T'}
+TAG_TNAM :: FourCC{'T', 'N', 'A', 'M'}
+TAG_TX00 :: FourCC{'T', 'X', '0', '0'}
+TAG_TX01 :: FourCC{'T', 'X', '0', '1'}
+TAG_TX07 :: FourCC{'T', 'X', '0', '7'}
 
 RECORD_FLAG_ESM        :: u32(0x0000_0001)
 RECORD_FLAG_ESL        :: u32(0x0000_0200)
@@ -769,6 +775,68 @@ esm_decode_land_full :: proc(
 	}
 	out.alpha_layers = layers[:]
 	return out, out.has_heights || out.has_normals || out.has_colors
+}
+
+Land_Tex_Paths :: struct {
+	diffuse: string,
+	normal:  string,
+	smooth:  string,
+}
+
+// Resolves a LAND BTXT/ATXT LTEX FormID -> TNAM (TXST FormID) -> TX00/TX01/TX07 DDS paths.
+esm_resolve_ltex_textures :: proc(
+	store: ^Form_Store,
+	ltex_id: u32,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (out: Land_Tex_Paths, ok: bool) {
+	if ltex_id == 0 {return {}, false}
+	lrec, lok := esm_find_by_id(store, ltex_id)
+	if !lok || lrec.kind != TAG_LTEX {return {}, false}
+	lpayload := esm_record_payload(store, lrec, scratch) or_return
+
+	txst_id := u32(0)
+	lcur := subrecord_cursor(lpayload)
+	for {
+		tag, sdata, sok := subrecord_next(&lcur)
+		if !sok {break}
+		if tag == TAG_TNAM && len(sdata) >= 4 {
+			txst_id = get_u32le(sdata, 0)
+			break
+		}
+	}
+	if txst_id == 0 {return {}, false}
+
+	trec, tok := esm_find_by_id(store, txst_id)
+	if !tok || trec.kind != TAG_TXST {return {}, false}
+	tpayload := esm_record_payload(store, trec, scratch) or_return
+
+	fix_tex :: proc(raw: []u8, alloc: runtime.Allocator) -> string {
+		s := cstr_slice(raw)
+		if s == "" {return ""}
+		norm := normalize_path(s, alloc)
+		if !strings.has_prefix(norm, "textures/") {
+			pref := strings.concatenate({"textures/", norm}, alloc)
+			delete(norm, alloc)
+			return pref
+		}
+		return norm
+	}
+
+	tcur := subrecord_cursor(tpayload)
+	for {
+		tag, sdata, sok := subrecord_next(&tcur)
+		if !sok {break}
+		switch tag {
+		case TAG_TX00:
+			if out.diffuse == "" {out.diffuse = fix_tex(sdata, allocator)}
+		case TAG_TX01:
+			if out.normal == "" {out.normal = fix_tex(sdata, allocator)}
+		case TAG_TX07:
+			if out.smooth == "" {out.smooth = fix_tex(sdata, allocator)}
+		}
+	}
+	return out, out.diffuse != ""
 }
 
 NavMesh_Tri :: struct {

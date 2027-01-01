@@ -124,7 +124,7 @@ g_vsync_on: bool
 g_radio_channel: int // 0=off, 1=DCR, 2=Classical
 
 @(private="file")
-scan_fos_saves :: proc(cache: ^F4_Cache, menu: ^F4_Menu) {
+scan_fos_saves :: proc(cache: ^F4_Cache, menu: ^F4_Menu, assets: ^host.Assets) {
 	if g_saves_scanned || cache == nil || menu == nil {return}
 	g_saves_scanned = true
 
@@ -169,7 +169,17 @@ scan_fos_saves :: proc(cache: ^F4_Cache, menu: ^F4_Menu) {
 		if int(count) >= len(slots) {break}
 		lbl := filepath.base(path)
 		if fos, ok := port.fos_load_file(path); ok {
-			lbl = fmt.tprintf("LV %d  %s  —  %s", fos.player_level, fos.player_name, fos.player_location)
+			if fos.game_date != "" {
+				lbl = fmt.tprintf("LV %d  %s  —  %s  [%s]", fos.player_level, fos.player_name, fos.player_location, fos.game_date)
+			} else {
+				lbl = fmt.tprintf("LV %d  %s  —  %s", fos.player_level, fos.player_name, fos.player_location)
+			}
+			if assets != nil && len(fos.screenshot_rgba) > 0 && fos.screenshot_w > 0 && fos.screenshot_h > 0 {
+				tkey := fmt.tprintf("fos_thumb_%d", count)
+				if tid, tok := host.assets_texture_generate(assets, fos.screenshot_rgba, int(fos.screenshot_w), int(fos.screenshot_h), true, tkey); tok {
+					cache.save_thumbs[count] = tid
+				}
+			}
 			port.fos_destroy(&fos)
 		}
 		base.text_set(slots[count][:], lbl)
@@ -206,10 +216,14 @@ reload_world_at_target :: proc(cache: ^F4_Cache, commands: core.Commands, player
 	clear(&cache.pending_refs)
 	clear(&cache.pending_actors)
 	clear(&cache.pending_lands)
+	for lr in cache.pending_lods {delete(lr.path)}
+	clear(&cache.pending_lods)
+	clear(&cache.fos_disabled_refs)
 	cache.world_ready = false
 	cache.player_visual_built = false
 	cache.refs_spawned = 0
 	cache.lands_built = 0
+	cache.lods_built = 0
 	cache.lights_spawned = 0
 	cache.npcs_spawned = 0
 	cache.colliders_built = 0
@@ -252,11 +266,62 @@ fast_travel_to :: proc(cache: ^F4_Cache, commands: core.Commands, players: ^core
 	}
 }
 
+@(private="file")
+play_radio_channel :: proc(cache: ^F4_Cache, m: ^mixer.Mixer, channel: int) {
+	if cache == nil || m == nil {return}
+	if cache.radio_voice != {} {
+		mixer.voice_stop(m, cache.radio_voice)
+		cache.radio_voice = {}
+	}
+	if channel == 0 {return}
+	snd: mixer.Sound
+	if channel == 1 {
+		if cache.sound_radio_dcr == {} {
+			for path, _ in cache.vfs.index {
+				if !strings.has_suffix(path, ".xwm") && !strings.has_suffix(path, ".wav") {continue}
+				if !strings.contains(path, "radio") {continue}
+				if strings.contains(path, "classical") {continue}
+				if raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator); rok {
+					if pcm, ch, sr, dok := port.audio_decode_pcm(raw, context.temp_allocator); dok && len(pcm) > 0 {
+						if s, err := mixer.sound_create(m, pcm, ch, sr); err == .None {
+							cache.sound_radio_dcr = s
+							fmt.printfln("[f4] Pip-Boy Radio (DCR) loaded: %s (%dHz, %dch)", path, sr, ch)
+							break
+						}
+					}
+				}
+			}
+		}
+		snd = cache.sound_radio_dcr
+	} else if channel == 2 {
+		if cache.sound_radio_classical == {} {
+			for path, _ in cache.vfs.index {
+				if !strings.has_suffix(path, ".xwm") && !strings.has_suffix(path, ".wav") {continue}
+				if !strings.contains(path, "classical") {continue}
+				if raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator); rok {
+					if pcm, ch, sr, dok := port.audio_decode_pcm(raw, context.temp_allocator); dok && len(pcm) > 0 {
+						if s, err := mixer.sound_create(m, pcm, ch, sr); err == .None {
+							cache.sound_radio_classical = s
+							fmt.printfln("[f4] Pip-Boy Radio (Classical) loaded: %s (%dHz, %dch)", path, sr, ch)
+							break
+						}
+					}
+				}
+			}
+		}
+		snd = cache.sound_radio_classical
+	}
+	if snd != {} {
+		cache.radio_voice = mixer.voice_play(m, snd)
+	}
+}
+
 // Frame-rate UI controller for Pause/Main Menu & Pip-Boy 3000 (runs even while paused by Modal screen).
 @(step="frame")
 f4_ui_controller :: proc(
 	app: ^host.App,
 	cache: ^F4_Cache,
+	assets: ^host.Assets,
 	commands: core.Commands,
 	events: core.Ref(gui.UI_Events),
 	settings: ^render.Graphics_Settings,
@@ -270,7 +335,7 @@ f4_ui_controller :: proc(
 ) {
 	if cache == nil || menu == nil || pipboy == nil {return}
 
-	scan_fos_saves(cache, menu)
+	scan_fos_saves(cache, menu, assets)
 
 	// Optional env var overrides for automated UI captures (F4_OPEN_MENU=1, F4_OPEN_PIPBOY=1, F4_PIPBOY_TAB=INV)
 	if !g_ui_env_applied && cache.world_ready && cache.refs_spawned >= 120 {
@@ -404,12 +469,15 @@ f4_ui_controller :: proc(
 			pipboy.open = false
 		case .RadioDCR:
 			g_radio_channel = 1
+			play_radio_channel(cache, m, 1)
 			base.text_set(pipboy.status_msg[:], "TUNED: DIAMOND CITY RADIO")
 		case .RadioClassical:
 			g_radio_channel = 2
+			play_radio_channel(cache, m, 2)
 			base.text_set(pipboy.status_msg[:], "TUNED: CLASSICAL RADIO")
 		case .RadioOff:
 			g_radio_channel = 0
+			play_radio_channel(cache, m, 0)
 			base.text_set(pipboy.status_msg[:], "RADIO OFF")
 		}
 	}

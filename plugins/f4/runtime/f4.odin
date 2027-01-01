@@ -20,6 +20,12 @@ F4_Cell_Target :: struct {
 	radius:    i32,                   // exterior cell radius around target (default 1 => 3x3)
 }
 
+F4_LOD_Request :: struct {
+	path:       string,
+	base_fo4:   [3]f32,
+	is_terrain: bool,
+}
+
 @(storage,life="world_host")
 F4_Cache :: struct {
 	initialized:   bool,
@@ -46,6 +52,8 @@ F4_Cache :: struct {
 	pending_refs:        [dynamic]u32, // indices into esm.refs waiting to spawn
 	pending_actors:      [dynamic]u32, // indices into esm.refs (ACHR) waiting to spawn
 	pending_lands:       [dynamic]u32, // indices into esm.lands waiting to build
+	pending_lods:        [dynamic]F4_LOD_Request, // distant .btr/.bto LOD chunks
+	fos_disabled_refs:   map[u32]bool, // REFR FormIDs disabled/deleted in .fos ChangeForms
 	spawned_ents:        [dynamic]core.Entity,
 	player_visual_ents:  [dynamic]core.Entity,
 	weapon_ents:         [dynamic]core.Entity,
@@ -71,6 +79,7 @@ F4_Cache :: struct {
 	player_speed:         f32,
 	fire_anim:            f32,
 	save_paths:           [5]string,
+	save_thumbs:          [5]base.Asset_Id,
 	mswp_cache:           map[u32][]port.Material_Swap_Entry,
 	tex_ids:        map[string]base.Asset_Id,
 	mat_ids:        map[string]base.Asset_Id,
@@ -78,11 +87,15 @@ F4_Cache :: struct {
 	fallback_mat:   base.Asset_Id,
 	terrain_mat:    base.Asset_Id,
 	npc_mat:        base.Asset_Id,
-	sound_ui:       mixer.Sound,
-	sound_fire:     mixer.Sound,
+	sound_ui:              mixer.Sound,
+	sound_fire:            mixer.Sound,
+	sound_radio_dcr:       mixer.Sound,
+	sound_radio_classical: mixer.Sound,
+	radio_voice:           mixer.Voice,
 	meshes_built:    i32,
 	refs_spawned:    i32,
 	lands_built:     i32,
+	lods_built:      i32,
 	colliders_built: i32,
 	lights_spawned:  i32,
 	npcs_spawned:    i32,
@@ -93,6 +106,9 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.pending_refs)
 	delete(cache.pending_actors)
 	delete(cache.pending_lands)
+	for lr in cache.pending_lods {delete(lr.path)}
+	delete(cache.pending_lods)
+	delete(cache.fos_disabled_refs)
 	delete(cache.spawned_ents)
 	delete(cache.player_visual_ents)
 	delete(cache.weapon_ents)
@@ -130,6 +146,9 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.folder)
 	cache.sound_ui = {}
 	cache.sound_fire = {}
+	cache.sound_radio_dcr = {}
+	cache.sound_radio_classical = {}
+	cache.radio_voice = {}
 	cache^ = {}
 }
 

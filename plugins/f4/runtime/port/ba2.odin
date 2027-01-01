@@ -510,6 +510,13 @@ vfs_destroy :: proc(v: ^VFS) {
 
 // Reads a virtual path (e.g. "strings/fallout4_en.strings"), preferring loose files in Data/.
 // When max_dim > 0 on a DX10 texture, skips decompressing oversized mip chunks.
+vfs_exists :: proc(v: ^VFS, virtual_path: string) -> bool {
+	if v == nil || virtual_path == "" {return false}
+	norm := normalize_path(virtual_path, context.temp_allocator)
+	_, ok := v.index[norm]
+	return ok
+}
+
 vfs_read :: proc(v: ^VFS, virtual_path: string, allocator := context.allocator, max_dim := 0) -> (data: []u8, ok: bool) {
 	norm := normalize_path(virtual_path, context.temp_allocator)
 

@@ -29,6 +29,7 @@ BURST_REF_THRESHOLD :: 1800
 MAX_INITIAL_REFS :: 1800
 MAX_SPAWN_REFS_PER_TICK :: 96
 MAX_LANDS_PER_TICK :: 2
+MAX_LODS_PER_TICK :: 2
 MAX_MESH_COLLIDERS :: 256
 MAX_POINT_LIGHTS :: 24
 SHADOW_CAST_DIST_SQ :: f32(45.0 * 45.0)
@@ -225,6 +226,45 @@ get_or_load_smooth_spec_texture :: proc(
 	return id
 }
 
+@(private="file")
+get_or_load_greyscale_tinted_texture :: proc(
+	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	diff_path: string,
+	lut_path: string,
+	palette_scale: f32,
+) -> base.Asset_Id {
+	if diff_path == "" || lut_path == "" {return {}}
+	v := clamp(palette_scale, 0.0, 1.0)
+	vbucket := int(math.round(v * 20.0))
+	pal_key := fmt.tprintf("pal%d:%s|%s", vbucket, diff_path, lut_path)
+	if id, known := cache.tex_ids[pal_key]; known {return id}
+
+	id: base.Asset_Id
+	if raw_d, dok := port.vfs_read(&cache.vfs, diff_path, context.temp_allocator, max_dim = 256); dok {
+		if raw_l, lok := port.vfs_read(&cache.vfs, lut_path, context.temp_allocator, max_dim = 256); lok {
+			if px_d, wd, hd, _, dec_d := port.dds_decode_rgba8(raw_d, 256, context.temp_allocator); dec_d {
+				if px_l, wl, hl, _, dec_l := port.dds_decode_rgba8(raw_l, 256, context.temp_allocator); dec_l && wl > 0 && hl > 0 {
+					ly := clamp(int(v * f32(hl - 1)), 0, hl - 1)
+					for i := 0; i + 3 < len(px_d); i += 4 {
+						lum := f32(px_d[i + 0]) / 255.0
+						lx := clamp(int(lum * f32(wl - 1)), 0, wl - 1)
+						li := (ly * wl + lx) * 4
+						px_d[i + 0] = px_l[li + 0]
+						px_d[i + 1] = px_l[li + 1]
+						px_d[i + 2] = px_l[li + 2]
+					}
+					if made, mok := host.assets_texture_generate(assets, px_d, wd, hd, true, pal_key); mok {
+						id = made
+					}
+				}
+			}
+		}
+	}
+	cache.tex_ids[strings.clone(pal_key)] = id
+	return id
+}
+
 @(private="package")
 get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port.NIF_Shape) -> base.Asset_Id {
 	key := shape.material_path
@@ -244,6 +284,9 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 	two_sided := shape.two_sided
 	bgsm_smoothness := f32(0.85)
 	bgsm_spec_mult := f32(0.75)
+	bgsm_use_palette := false
+	bgsm_palette_tex := ""
+	bgsm_palette_scale := f32(0.5)
 
 	is_glass := strings.contains(key, "glass") || strings.contains(key, "window")
 	is_lamp := strings.contains(key, "light") || strings.contains(key, "lamp") || strings.contains(key, "bulb")
@@ -264,6 +307,9 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 				info.base_color = m.base_color
 				bgsm_smoothness = m.smoothness
 				bgsm_spec_mult = m.specular_mult
+				bgsm_use_palette = m.grayscale_to_palette_color && m.greyscale_tex != ""
+				bgsm_palette_tex = m.greyscale_tex
+				bgsm_palette_scale = m.grayscale_to_palette_scale
 				// Fallback scalar roughness when _s.dds is absent
 				info.roughness = clamp(1.0 - m.smoothness * 0.55, 0.42, 0.96)
 				info.specular_color = m.specular_color
@@ -281,8 +327,15 @@ get_or_load_material :: proc(cache: ^F4_Cache, assets: ^host.Assets, shape: port
 		}
 	}
 
-	if tid := get_or_load_texture(cache, assets, diff_path, true); tid != {} {
-		info.maps.base_color.texture = tid
+	diff_tid: base.Asset_Id
+	if bgsm_use_palette && diff_path != "" {
+		diff_tid = get_or_load_greyscale_tinted_texture(cache, assets, diff_path, bgsm_palette_tex, bgsm_palette_scale)
+	}
+	if diff_tid == {} {
+		diff_tid = get_or_load_texture(cache, assets, diff_path, true)
+	}
+	if diff_tid != {} {
+		info.maps.base_color.texture = diff_tid
 	} else {
 		// Avoid blinding white untextured surfaces when a diffuse map is absent.
 		info.base_color = is_glass ? [3]f32{0.35, 0.42, 0.46} : [3]f32{0.26, 0.25, 0.24}
@@ -348,6 +401,7 @@ get_or_load_nif_mesh :: proc(
 	model_path: string,
 	budget_left: ^int,
 	mswp_id: u32 = 0,
+	allow_collider: bool = true,
 ) -> (id: base.Asset_Id, ready: bool) {
 	norm := port.normalize_path(model_path, context.temp_allocator)
 	if !strings.has_prefix(norm, "meshes/") {
@@ -441,7 +495,7 @@ get_or_load_nif_mesh :: proc(
 		indices   = idx[:],
 		materials = tri_mats[:],
 	}
-	collide := wants_mesh_collider(norm) && cache.colliders_built < MAX_MESH_COLLIDERS
+	collide := allow_collider && wants_mesh_collider(norm) && cache.colliders_built < MAX_MESH_COLLIDERS
 	opts := host.Mesh_Generate_Options{
 		no_lods   = true,
 		collision = collide,
@@ -458,6 +512,42 @@ get_or_load_nif_mesh :: proc(
 }
 
 @(private="file")
+get_or_load_land_material :: proc(
+	cache: ^F4_Cache,
+	assets: ^host.Assets,
+	ltex_id: u32,
+	scratch: ^[dynamic]u8,
+) -> base.Asset_Id {
+	if ltex_id == 0 {return cache.terrain_mat}
+	key := fmt.tprintf("ltex:%08x", ltex_id)
+	if id, known := cache.mat_ids[key]; known {return id != {} ? id : cache.terrain_mat}
+
+	id := cache.terrain_mat
+	if paths, ok := port.esm_resolve_ltex_textures(&cache.esm, ltex_id, scratch, context.temp_allocator); ok {
+		info := asset.MATERIAL_DEFAULTS
+		info.base_color = {0.72, 0.70, 0.66}
+		info.roughness = 0.94
+		info.specular_factor = 0.18
+		if tid := get_or_load_texture(cache, assets, paths.diffuse, true); tid != {} {
+			info.maps.base_color.texture = tid
+		}
+		if nid := get_or_load_texture(cache, assets, paths.normal, false); nid != {} {
+			info.maps.normal.texture = nid
+		}
+		if mrid := get_or_load_smooth_spec_texture(cache, assets, paths.smooth, 0.35); mrid != {} {
+			info.maps.metallic_roughness.texture = mrid
+			info.maps.specular.texture = mrid
+			info.roughness = 1.0
+		}
+		if made, mok := host.assets_material_generate(assets, info); mok {
+			id = made
+		}
+	}
+	cache.mat_ids[strings.clone(key)] = id
+	return id
+}
+
+@(private="file")
 build_land_chunk :: proc(
 	cache: ^F4_Cache,
 	assets: ^host.Assets,
@@ -469,13 +559,14 @@ build_land_chunk :: proc(
 	cell := cache.esm.cells[cidx]
 
 	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
-	heights: [port.LAND_GRID_SIZE * port.LAND_GRID_SIZE]f32
-	if !port.esm_decode_land_heights(&cache.esm, land, &heights, &scratch) {return}
+	full, ok_full := port.esm_decode_land_full(&cache.esm, land, &scratch, context.temp_allocator)
+	if !ok_full || !full.has_heights {return}
 
 	N :: port.LAND_GRID_SIZE
 	pos := make([]mg.Vec3, N * N, context.temp_allocator)
 	nrm := make([]mg.Vec3, N * N, context.temp_allocator)
 	uvs := make([]mg.Vec2, N * N, context.temp_allocator)
+	cols := make([]mg.Vec4, N * N, context.temp_allocator)
 
 	base_x := f32(cell.grid_x) * FO4_CELL_UNITS
 	base_y := f32(cell.grid_y) * FO4_CELL_UNITS
@@ -485,42 +576,87 @@ build_land_chunk :: proc(
 			vi := gy * N + gx
 			fx := base_x + f32(gx) * FO4_LAND_STEP_UNITS
 			fy := base_y + f32(gy) * FO4_LAND_STEP_UNITS
-			fz := heights[vi]
+			fz := full.heights[vi]
 			pos[vi] = fo4_to_mirai_pos({fx, fy, fz}, cache.origin_fo4)
-			uvs[vi] = {f32(gx) / f32(N - 1), f32(gy) / f32(N - 1)}
+			uvs[vi] = {f32(gx) * 0.5, f32(gy) * 0.5} // 16 tiles per 32-quad cell
+			if full.has_normals {
+				vn := fo4_to_mirai_vec(full.normals[vi])
+				nl := linalg.length(vn)
+				nrm[vi] = nl > 1e-4 ? vn / nl : mg.Vec3{0, 1, 0}
+			}
+			if full.has_colors {
+				cr := f32(full.colors[vi].x) / 255.0
+				cg := f32(full.colors[vi].y) / 255.0
+				cb := f32(full.colors[vi].z) / 255.0
+				cols[vi] = {cr * cr, cg * cg, cb * cb, 1.0}
+			} else {
+				cols[vi] = {1, 1, 1, 1}
+			}
 		}
 	}
 
-	idx := make([]u32, (N - 1) * (N - 1) * 6, context.temp_allocator)
+	// Pick dominant LTEX per quadrant (BTXT base, overridden by ATXT layer if dominant)
+	quad_ltex := full.base_textures
+	for q in 0 ..< 4 {
+		best_sum := f32(0)
+		best_id := u32(0)
+		for layer in full.alpha_layers {
+			if int(layer.quadrant) != q || layer.texture_id == 0 {continue}
+			s := f32(0)
+			for op in layer.opacity {s += op}
+			if s > best_sum {
+				best_sum = s
+				best_id = layer.texture_id
+			}
+		}
+		if quad_ltex[q] == 0 || best_sum > 140.0 {
+			if best_id != 0 {quad_ltex[q] = best_id}
+		}
+	}
+	slots: [4]base.Asset_Id
+	for q in 0 ..< 4 {
+		slots[q] = get_or_load_land_material(cache, assets, quad_ltex[q], &scratch)
+	}
+
+	num_quads := (N - 1) * (N - 1)
+	idx := make([]u32, num_quads * 6, context.temp_allocator)
+	tri_mats := make([]u32, num_quads * 2, context.temp_allocator)
 	k := 0
+	tk := 0
 	for gy in 0 ..< N - 1 {
 		for gx in 0 ..< N - 1 {
 			i00 := u32(gy * N + gx)
 			i10 := u32(gy * N + gx + 1)
 			i01 := u32((gy + 1) * N + gx)
 			i11 := u32((gy + 1) * N + gx + 1)
-			// Winding adjusted for Mirai Y-up (+Z flipped from -Y)
 			idx[k+0], idx[k+1], idx[k+2] = i00, i10, i11
 			idx[k+3], idx[k+4], idx[k+5] = i00, i11, i01
 			k += 6
+			q := u32((gy >= 16 ? 2 : 0) + (gx >= 16 ? 1 : 0))
+			tri_mats[tk+0] = q
+			tri_mats[tk+1] = q
+			tk += 2
 		}
 	}
 
-	mg.mesh_compute_normals(pos, idx, nrm)
+	if !full.has_normals {
+		mg.mesh_compute_normals(pos, idx, nrm)
+	}
 
 	m := mg.Mesh{
 		positions = pos,
 		normals   = nrm,
 		uvs       = uvs,
+		colors    = cols,
 		indices   = idx,
+		materials = tri_mats,
 	}
-	slots := []base.Asset_Id{cache.terrain_mat}
 	opts := host.Mesh_Generate_Options{
 		no_lods   = true,
 		collision = true,
 		label     = fmt.tprintf("land_%d_%d", cell.grid_x, cell.grid_y),
 	}
-	mesh_id, ok := host.assets_mesh_generate(assets, m, slots, nil, opts)
+	mesh_id, ok := host.assets_mesh_generate(assets, m, slots[:], nil, opts)
 	if !ok {return}
 
 	e := core.commands_create(commands)
@@ -667,12 +803,82 @@ select_initial_world :: proc(
 		cache.origin_fo4 = cache.fos.player_pos
 	}
 
+	// Apply .fos ChangeForms: index REFRs whose saved flags mark them disabled/deleted
+	clear(&cache.fos_disabled_refs)
+	if cache.has_fos && len(cache.fos.change_forms) > 0 {
+		for cf in cache.fos.change_forms {
+			// form_type 0 = REFR; change_flags bit 0 (0x1) = CHANGE_FORM_FLAGS
+			if cf.form_type == 0 && (cf.change_flags & 0x0000_0001) != 0 && cf.ref_id != 0 {
+				// Record change-tracked refs; if bit 25 (0x0200_0000 = disabled state changed) is set, mark disabled
+				if (cf.change_flags & 0x0200_0000) != 0 {
+					cache.fos_disabled_refs[cf.ref_id] = true
+				}
+			}
+		}
+	}
+
+	// Queue distant LOD terrain (.btr) & object (.bto) blocks outside the active cell square
+	if !target_cell.is_interior {
+		ws_name := "commonwealth"
+		if wrec, wok := port.esm_find_by_id(&cache.esm, cache.world_id); wok && wrec.edid != "" {
+			ws_name = strings.to_lower(wrec.edid, context.temp_allocator)
+		}
+		align_floor :: proc(v, step: i32) -> i32 {
+			r := v % step
+			if r < 0 {r += step}
+			return v - r
+		}
+		min_ax := cache.center_gx - radius
+		max_ax := cache.center_gx + radius
+		min_ay := cache.center_gy - radius
+		max_ay := cache.center_gy + radius
+
+		// Level-4 ring: [-16..+16] cells around center (4x4 cell blocks)
+		c4x := align_floor(cache.center_gx, 4)
+		c4y := align_floor(cache.center_gy, 4)
+		for by := c4y - 16; by <= c4y + 12; by += 4 {
+			for bx := c4x - 16; bx <= c4x + 12; bx += 4 {
+				// Skip blocks overlapping active detailed cells to prevent Z-fighting
+				overlaps := !(bx + 3 < min_ax || bx > max_ax || by + 3 < min_ay || by > max_ay)
+				if overlaps {continue}
+				base_fo4 := [3]f32{f32(bx) * FO4_CELL_UNITS, f32(by) * FO4_CELL_UNITS, 0}
+				btr := fmt.tprintf("meshes/terrain/%s/%s.4.%d.%d.btr", ws_name, ws_name, bx, by)
+				if port.vfs_exists(&cache.vfs, btr) {
+					append(&cache.pending_lods, F4_LOD_Request{path = strings.clone(btr), base_fo4 = base_fo4, is_terrain = true})
+				}
+				bto := fmt.tprintf("meshes/terrain/%s/objects/%s.4.%d.%d.bto", ws_name, ws_name, bx, by)
+				if port.vfs_exists(&cache.vfs, bto) {
+					append(&cache.pending_lods, F4_LOD_Request{path = strings.clone(bto), base_fo4 = base_fo4, is_terrain = false})
+				}
+			}
+		}
+		// Level-8 outer horizon ring: [-32..+32] excluding the level-4 covered area
+		c8x := align_floor(cache.center_gx, 8)
+		c8y := align_floor(cache.center_gy, 8)
+		for by := c8y - 32; by <= c8y + 24; by += 8 {
+			for bx := c8x - 32; bx <= c8x + 24; bx += 8 {
+				inside_l4 := (bx >= c4x - 16 && bx + 7 <= c4x + 15 && by >= c4y - 16 && by + 7 <= c4y + 15)
+				if inside_l4 {continue}
+				base_fo4 := [3]f32{f32(bx) * FO4_CELL_UNITS, f32(by) * FO4_CELL_UNITS, 0}
+				btr := fmt.tprintf("meshes/terrain/%s/%s.8.%d.%d.btr", ws_name, ws_name, bx, by)
+				if port.vfs_exists(&cache.vfs, btr) {
+					append(&cache.pending_lods, F4_LOD_Request{path = strings.clone(btr), base_fo4 = base_fo4, is_terrain = true})
+				}
+				bto := fmt.tprintf("meshes/terrain/%s/objects/%s.8.%d.%d.bto", ws_name, ws_name, bx, by)
+				if port.vfs_exists(&cache.vfs, bto) {
+					append(&cache.pending_lods, F4_LOD_Request{path = strings.clone(bto), base_fo4 = base_fo4, is_terrain = false})
+				}
+			}
+		}
+	}
+
 	// Queue static REFRs and nearby ACHR NPCs in active cells
 	Ref_Dist :: struct {idx: u32, d2: f32}
 	ref_dists := make([dynamic]Ref_Dist, 0, 1024, context.temp_allocator)
 	for r, ri in cache.esm.refs {
 		if r.cell_id not_in active_set {continue}
 		if (r.flags & (port.RECORD_FLAG_DELETED | port.RECORD_FLAG_DISABLED)) != 0 {continue}
+		if cache.fos_disabled_refs[r.form_id] {continue}
 		if r.enable_parent != 0 {
 			if ep, epok := port.esm_find_by_id(&cache.esm, r.enable_parent); epok {
 				parent_disabled := (ep.flags & port.RECORD_FLAG_DISABLED) != 0
@@ -1067,6 +1273,32 @@ f4_world_tick :: proc(
 		li := pop(&cache.pending_lands)
 		build_land_chunk(cache, assets, commands, cache.esm.lands[li])
 		lands_this_tick += 1
+	}
+
+	// Stream distant LOD terrain (.btr) & object (.bto) chunks (no collision, no shadows)
+	lods_this_tick := 0
+	lod_budget := MAX_LODS_PER_TICK
+	for len(cache.pending_lods) > 0 && lods_this_tick < MAX_LODS_PER_TICK && ctime.tick_since(t0) < budget {
+		req := pop(&cache.pending_lods)
+		mid, ready := get_or_load_nif_mesh(cache, assets, req.path, &lod_budget, 0, false)
+		delete(req.path)
+		if ready && mid != {} {
+			e := core.commands_create(commands)
+			core.commands_add(commands, e, core.Transient{})
+			core.commands_add(commands, e, core.Transform{
+				position = fo4_to_mirai_pos(req.base_fo4, cache.origin_fo4),
+				rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
+				scale    = {1, 1, 1},
+			})
+			core.commands_add(commands, e, render.Mesh_Renderer{
+				mesh    = mid,
+				shape   = .None,
+				shadows = false,
+			})
+			append(&cache.spawned_ents, e)
+			cache.lods_built += 1
+		}
+		lods_this_tick += 1
 	}
 
 	// Stream static REFR meshes, lights + colliders with per-tick time and mesh budgets.

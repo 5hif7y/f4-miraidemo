@@ -162,24 +162,25 @@ ensure_f4_audio_cues :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
 	if m == nil || cache.sound_ready || len(cache.vfs.index) == 0 {return}
 	cache.sound_ready = true
 
-	// Try to load a real WAV or XWM/FUZ cue from the mounted Fallout 4 BA2 archives.
-	loaded := 0
-	for path, _ in cache.vfs.index {
-		if !strings.has_suffix(path, ".wav") && !strings.has_suffix(path, ".xwm") {continue}
-		raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator)
-		if !rok {continue}
-		pcm, ch, sr, dok := port.audio_decode_pcm(raw, context.temp_allocator)
-		if !dok || len(pcm) == 0 {continue}
-		snd, err := mixer.sound_create(m, pcm, ch, sr)
-		if err != .None {continue}
-		if loaded == 0 {
-			cache.sound_ui = snd
-		} else {
-			cache.sound_fire = snd
-			break
+	// Prefer authentic UI and weapon SFX from mounted Fallout 4 BA2 archives (.wav/.xwm/.fuz).
+	load_first_matching :: proc(cache: ^F4_Cache, m: ^mixer.Mixer, needle: string) -> mixer.Sound {
+		for path, _ in cache.vfs.index {
+			if !strings.contains(path, needle) {continue}
+			if !strings.has_suffix(path, ".wav") && !strings.has_suffix(path, ".xwm") && !strings.has_suffix(path, ".fuz") {continue}
+			raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator)
+			if !rok {continue}
+			pcm, ch, sr, dok := port.audio_decode_pcm(raw, context.temp_allocator)
+			if !dok || len(pcm) == 0 {continue}
+			snd, err := mixer.sound_create(m, pcm, ch, sr)
+			if err == .None {return snd}
 		}
-		loaded += 1
+		return {}
 	}
+
+	cache.sound_ui = load_first_matching(cache, m, "sound/fx/ui/")
+	cache.sound_fire = load_first_matching(cache, m, "sound/fx/wpn/")
+	if cache.sound_ui == {} {cache.sound_ui = load_first_matching(cache, m, ".wav")}
+	if cache.sound_fire == {} {cache.sound_fire = cache.sound_ui}
 }
 
 @(private="file")
