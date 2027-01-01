@@ -780,13 +780,42 @@ select_initial_world :: proc(
 		port.esm_materialize_cell(&cache.esm, cid)
 	}
 
-	// Queue LAND chunks for active cells and estimate terrain height at origin
+	// Seal LAND-to-LOD seam: also materialize & queue LAND for any exterior cells covered by
+	// skipped level-4 LOD blocks so detailed terrain meets the level-4 .btr ring with zero gaps.
+	land_set := make(map[u32]bool, len(cache.active_cells) * 4, context.temp_allocator)
+	for cid in cache.active_cells {land_set[cid] = true}
+	if !target_cell.is_interior {
+		align_floor_l :: proc(v, step: i32) -> i32 {
+			r := v % step
+			if r < 0 {r += step}
+			return v - r
+		}
+		min_ax := cache.center_gx - radius
+		max_ax := cache.center_gx + radius
+		min_ay := cache.center_gy - radius
+		max_ay := cache.center_gy + radius
+		sx0 := align_floor_l(min_ax, 4)
+		sx1 := align_floor_l(max_ax, 4) + 3
+		sy0 := align_floor_l(min_ay, 4)
+		sy1 := align_floor_l(max_ay, 4) + 3
+		for c in cache.esm.cells {
+			if c.is_interior || c.world_id != cache.world_id {continue}
+			if c.grid_x >= sx0 && c.grid_x <= sx1 && c.grid_y >= sy0 && c.grid_y <= sy1 {
+				if c.form_id not_in land_set {
+					land_set[c.form_id] = true
+					port.esm_materialize_cell(&cache.esm, c.form_id)
+				}
+			}
+		}
+	}
+
+	// Queue LAND chunks for active + seam cells and estimate terrain height at origin
 	origin_z_sum := f32(0)
 	origin_z_cnt := 0
 	scratch := make([dynamic]u8, 0, 65536, context.temp_allocator)
 	heights: [port.LAND_GRID_SIZE * port.LAND_GRID_SIZE]f32
 	for land, li in cache.esm.lands {
-		if land.cell_id not_in active_set {continue}
+		if land.cell_id not_in land_set {continue}
 		append(&cache.pending_lands, u32(li))
 		if land.cell_id == target_cell.form_id {
 			if port.esm_decode_land_heights(&cache.esm, land, &heights, &scratch) {

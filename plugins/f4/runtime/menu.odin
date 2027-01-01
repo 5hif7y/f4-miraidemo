@@ -27,6 +27,10 @@ F4_Menu_Page :: enum u8 {
 
 F4_Menu_Action :: enum u8 {
 	None,
+	SkipIntro,
+	Continue,
+	NewGame,
+	ReturnToMainMenu,
 	Resume,
 	Load0,
 	Load1,
@@ -71,9 +75,13 @@ F4_PipBoy_Action :: enum u8 {
 @(storage,life="transient",shared)
 F4_Menu :: struct {
 	open:         bool,
+	mode:         i32, // 0=Intro, 1=MainMenu, 2=PauseMenu
+	intro_phase:  i32, // 0=Bethesda Game Studios, 1=Fallout 4 / Please Stand By
 	page:         i32, // 0=Home, 1=Load, 2=Settings, 3=Controls
 	action:       F4_Menu_Action,
 	save_count:   i32,
+	load_thumb:   base.Asset_Id,
+	continue_sub: [80]u8 `mirai:"text"`,
 	title_sub:    [64]u8 `mirai:"text"`,
 	preset_label: [32]u8 `mirai:"text"`,
 	vsync_label:  [16]u8 `mirai:"text"`,
@@ -118,6 +126,14 @@ F4_PipBoy :: struct {
 g_saves_scanned: bool
 @(private="file")
 g_ui_env_applied: bool
+@(private="file")
+g_frontend_booted: bool
+@(private="file")
+g_intro_elapsed: f32
+@(private="file")
+g_intro_audio_started: bool
+@(private="file")
+g_main_theme_started: bool
 @(private="file")
 g_vsync_on: bool
 @(private="file")
@@ -188,6 +204,12 @@ scan_fos_saves :: proc(cache: ^F4_Cache, menu: ^F4_Menu, assets: ^host.Assets) {
 		count += 1
 	}
 	menu.save_count = count
+	if count > 0 {
+		menu.load_thumb = cache.save_thumbs[0]
+		base.text_set(menu.continue_sub[:], base.text_get(menu.save0[:]))
+	} else {
+		base.text_set(menu.continue_sub[:], "SANCTUARY HILLS")
+	}
 }
 
 @(private="file")
@@ -316,7 +338,66 @@ play_radio_channel :: proc(cache: ^F4_Cache, m: ^mixer.Mixer, channel: int) {
 	}
 }
 
-// Frame-rate UI controller for Pause/Main Menu & Pip-Boy 3000 (runs even while paused by Modal screen).
+@(private="file")
+stop_frontend_music :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
+	if cache == nil || m == nil {return}
+	if cache.music_voice != {} {
+		mixer.voice_stop(m, cache.music_voice)
+		cache.music_voice = {}
+	}
+}
+
+@(private="file")
+start_intro_audio :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
+	if cache == nil || m == nil || g_intro_audio_started {return}
+	g_intro_audio_started = true
+	if cache.sound_intro == {} && cache.folder != "" {
+		bk2_path := fmt.tprintf("%s/Data/Video/GameIntro_V3_B.bk2", cache.folder)
+		if os.exists(bk2_path) {
+			sr := 48000
+			ch := 2
+			if bk, bok := port.bk2_load_file(bk2_path, context.temp_allocator); bok {
+				if len(bk.audio_tracks) > 0 {
+					if bk.audio_tracks[0].sample_rate > 0 {sr = int(bk.audio_tracks[0].sample_rate)}
+					if bk.audio_tracks[0].channels > 0 {ch = bk.audio_tracks[0].channels}
+				}
+				port.bk2_destroy(&bk, context.temp_allocator)
+			}
+			if pcm, ok := port.bk2_decode_audio_track_pcm(bk2_path, 0, 11.0, context.temp_allocator); ok && len(pcm) > 0 {
+				if s, err := mixer.sound_create(m, pcm, ch, sr); err == .None {
+					cache.sound_intro = s
+					fmt.printfln("[f4] Intro BK2 audio loaded: %s (%dHz, %dch)", bk2_path, sr, ch)
+				}
+			}
+		}
+	}
+	if cache.sound_intro != {} {
+		stop_frontend_music(cache, m)
+		cache.music_voice = mixer.voice_play(m, cache.sound_intro)
+	}
+}
+
+@(private="file")
+start_main_theme :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
+	if cache == nil || m == nil || g_main_theme_started {return}
+	g_main_theme_started = true
+	if cache.sound_main_theme == {} {
+		if raw, rok := port.vfs_read(&cache.vfs, "music/special/mus_maintheme.xwm", context.temp_allocator); rok {
+			if pcm, ch, sr, dok := port.audio_decode_pcm(raw, context.temp_allocator); dok && len(pcm) > 0 {
+				if s, err := mixer.sound_create(m, pcm, ch, sr); err == .None {
+					cache.sound_main_theme = s
+					fmt.printfln("[f4] Main Menu theme loaded: music/special/mus_maintheme.xwm (%dHz, %dch)", sr, ch)
+				}
+			}
+		}
+	}
+	if cache.sound_main_theme != {} {
+		stop_frontend_music(cache, m)
+		cache.music_voice = mixer.voice_play(m, cache.sound_main_theme)
+	}
+}
+
+// Frame-rate UI controller for Intro, Main Menu, Pause Menu & Pip-Boy 3000.
 @(step="frame")
 f4_ui_controller :: proc(
 	app: ^host.App,
@@ -332,17 +413,57 @@ f4_ui_controller :: proc(
 	players: ^core.Table(F4_Player),
 	inventories: ^core.Table(F4_Inventory, .Read),
 	m: ^mixer.Mixer,
+	time: core.Time,
 ) {
 	if cache == nil || menu == nil || pipboy == nil {return}
 
 	scan_fos_saves(cache, menu, assets)
+
+	// Authentic Fallout 4 startup flow: Intro Logos (with GameIntro_V3_B.bk2 audio) -> Main Menu (with mus_maintheme.xwm).
+	// Skipped automatically when launching automated captures (F4_SKIP_INTRO=1, F4_SAVE, F4_OPEN_MENU, F4_OPEN_PIPBOY).
+	if !g_frontend_booted && cache.initialized && !cache.missing {
+		g_frontend_booted = true
+		skip := os.get_env("F4_SKIP_INTRO", context.temp_allocator) == "1" ||
+			os.get_env("F4_SAVE", context.temp_allocator) != "" ||
+			os.get_env("F4_OPEN_MENU", context.temp_allocator) == "1" ||
+			os.get_env("F4_OPEN_PIPBOY", context.temp_allocator) == "1"
+		if skip {
+			cache.in_frontend = false
+			menu.mode = 2
+		} else {
+			cache.in_frontend = true
+			menu.open = true
+			menu.mode = 0 // Intro
+			menu.intro_phase = 0
+			menu.page = 0
+			g_intro_elapsed = 0
+			start_intro_audio(cache, m)
+		}
+	}
+
+	// Advance Intro sequence (Bethesda Game Studios -> Fallout 4 Please Stand By -> Main Menu)
+	if menu.open && menu.mode == 0 {
+		dt := time.dt > 0 && time.dt < 0.25 ? time.dt : f32(1.0 / 60.0)
+		g_intro_elapsed += dt
+		if g_intro_elapsed < 4.5 {
+			menu.intro_phase = 0
+		} else if g_intro_elapsed < 9.5 {
+			menu.intro_phase = 1
+		} else {
+			menu.mode = 1
+			menu.page = 0
+			start_main_theme(cache, m)
+		}
+	}
 
 	// Optional env var overrides for automated UI captures (F4_OPEN_MENU=1, F4_OPEN_PIPBOY=1, F4_PIPBOY_TAB=INV)
 	if !g_ui_env_applied && cache.world_ready && cache.refs_spawned >= 120 {
 		g_ui_env_applied = true
 		if os.get_env("F4_OPEN_MENU", context.temp_allocator) == "1" {
 			menu.open = true
+			menu.mode = 1
 			menu.page = 0
+			start_main_theme(cache, m)
 		} else if os.get_env("F4_OPEN_PIPBOY", context.temp_allocator) == "1" {
 			pipboy.open = true
 			switch strings.to_upper(os.get_env("F4_PIPBOY_TAB", context.temp_allocator), context.temp_allocator) {
@@ -357,18 +478,24 @@ f4_ui_controller :: proc(
 
 	// Escape / Menu toggle
 	if gui.menu_pressed(events) {
-		if pipboy.open {
+		if menu.open && menu.mode == 0 {
+			// Skip intro directly to Main Menu
+			menu.mode = 1
+			menu.page = 0
+			start_main_theme(cache, m)
+		} else if pipboy.open {
 			pipboy.open = false
 			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
 		} else if menu.open {
 			if menu.page != 0 {
 				menu.page = 0
-			} else {
+			} else if !cache.in_frontend {
 				menu.open = false
 			}
 			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
 		} else {
 			menu.open = true
+			menu.mode = 2 // PauseMenu
 			menu.page = 0
 			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
 		}
@@ -399,22 +526,63 @@ f4_ui_controller :: proc(
 		if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
 		switch act {
 		case .None:
+		case .SkipIntro:
+			menu.mode = 1
+			menu.page = 0
+			start_main_theme(cache, m)
+		case .Continue:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
+			if menu.save_count > 0 {
+				load_fos_slot(cache, commands, players, 0, hud)
+			}
+			menu.mode = 2
+			menu.open = false
+		case .NewGame:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
+			fast_travel_to(cache, commands, players, "Sanctuary Hills", {-73000.0, 90000.0, 7400.0}, -18, 22, hud)
+			menu.mode = 2
+			menu.open = false
+		case .ReturnToMainMenu:
+			cache.in_frontend = true
+			menu.mode = 1
+			menu.page = 0
+			g_main_theme_started = false
+			start_main_theme(cache, m)
 		case .Resume:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
 			menu.open = false
 		case .Load0:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 0, hud)
+			menu.mode = 2
 			menu.open = false
 		case .Load1:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 1, hud)
+			menu.mode = 2
 			menu.open = false
 		case .Load2:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 2, hud)
+			menu.mode = 2
 			menu.open = false
 		case .Load3:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 3, hud)
+			menu.mode = 2
 			menu.open = false
 		case .Load4:
+			stop_frontend_music(cache, m)
+			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 4, hud)
+			menu.mode = 2
 			menu.open = false
 		case .PresetLow:
 			if settings != nil {render.graphics_preset_apply(settings, .Low)}

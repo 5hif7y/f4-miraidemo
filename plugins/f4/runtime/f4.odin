@@ -39,6 +39,7 @@ F4_Cache :: struct {
 	fos:           port.FOS_Save,
 	// World streaming & GPU asset caches
 	world_ready:         bool,
+	in_frontend:         bool,
 	player_spawned:      bool,
 	player_visual_built: bool,
 	third_person:        bool,
@@ -89,8 +90,11 @@ F4_Cache :: struct {
 	npc_mat:        base.Asset_Id,
 	sound_ui:              mixer.Sound,
 	sound_fire:            mixer.Sound,
+	sound_intro:           mixer.Sound,
+	sound_main_theme:      mixer.Sound,
 	sound_radio_dcr:       mixer.Sound,
 	sound_radio_classical: mixer.Sound,
+	music_voice:           mixer.Voice,
 	radio_voice:           mixer.Voice,
 	meshes_built:    i32,
 	refs_spawned:    i32,
@@ -146,8 +150,11 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.folder)
 	cache.sound_ui = {}
 	cache.sound_fire = {}
+	cache.sound_intro = {}
+	cache.sound_main_theme = {}
 	cache.sound_radio_dcr = {}
 	cache.sound_radio_classical = {}
+	cache.music_voice = {}
 	cache.radio_voice = {}
 	cache^ = {}
 }
