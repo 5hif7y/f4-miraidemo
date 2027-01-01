@@ -75,13 +75,51 @@ Pex_Object :: struct {
 	states:     []Pex_State,
 }
 
+Pex_Debug_Function :: struct {
+	object_name:  string,
+	state_name:   string,
+	func_name:    string,
+	func_type:    u8,
+	line_numbers: []u16,
+}
+
+Pex_Debug_Property_Group :: struct {
+	object_name: string,
+	group_name:  string,
+	doc_string:  string,
+	user_flags:  u32,
+	properties:  []string,
+}
+
+Pex_Debug_Struct_Order :: struct {
+	object_name: string,
+	order_name:  string,
+	variables:   []string,
+}
+
+Pex_Debug_Info :: struct {
+	present:         bool,
+	mod_time:        u64,
+	functions:       []Pex_Debug_Function,
+	property_groups: []Pex_Debug_Property_Group,
+	struct_orders:   []Pex_Debug_Struct_Order,
+}
+
+Pex_User_Flag :: struct {
+	name:       string,
+	flag_index: u8,
+}
+
 Pex_Script :: struct {
-	major:       u8,
-	minor:       u8,
-	game_id:     u16,
-	source_file: string,
-	strings:     []string,
-	objects:     []Pex_Object,
+	major:        u8,
+	minor:        u8,
+	game_id:      u16,
+	source_file:  string,
+	strings:      []string,
+	debug_info:   Pex_Debug_Info,
+	user_flags:   []Pex_User_Flag,
+	objects:      []Pex_Object,
+	bytes_parsed: int,
 }
 
 @(private="file")
@@ -312,35 +350,63 @@ pex_parse :: proc(data: []u8, allocator := context.allocator) -> (script: Pex_Sc
 	}
 	if r.err {pex_destroy(&script, allocator); return {}, false}
 
-	// Debug info (optional)
+	// Debug info (100% parsed and retained: mod_time, function line numbers, property groups, struct orders)
 	has_debug := pr_u8(&r)
 	if has_debug != 0 && !r.err {
-		_ = pr_u64(&r) // mod_time
+		script.debug_info.present = true
+		script.debug_info.mod_time = pr_u64(&r)
 		fn_dbg_count := int(pr_u16(&r))
-		for _ in 0..<fn_dbg_count {
-			_ = pr_u16(&r) // obj
-			_ = pr_u16(&r) // state
-			_ = pr_u16(&r) // func
-			_ = pr_u8(&r)  // func_type
-			ic := int(pr_u16(&r))
-			r.pos += ic * 2
+		if !r.err && fn_dbg_count > 0 {
+			script.debug_info.functions = make([]Pex_Debug_Function, fn_dbg_count, allocator)
+			for i in 0 ..< fn_dbg_count {
+				df := &script.debug_info.functions[i]
+				df.object_name = pr_str_ref(&r, script.strings)
+				df.state_name = pr_str_ref(&r, script.strings)
+				df.func_name = pr_str_ref(&r, script.strings)
+				df.func_type = pr_u8(&r)
+				ic := int(pr_u16(&r))
+				if !r.err && ic > 0 && r.pos + ic * 2 <= len(r.data) {
+					df.line_numbers = make([]u16, ic, allocator)
+					for j in 0 ..< ic {df.line_numbers[j] = pr_u16(&r)}
+				} else if ic > 0 {
+					r.err = true
+				}
+			}
 		}
 		if is_fo4 && !r.err {
 			grp_count := int(pr_u16(&r))
-			for _ in 0..<grp_count {
-				_ = pr_u16(&r) // obj
-				_ = pr_u16(&r) // group
-				_ = pr_u16(&r) // doc
-				_ = pr_u32(&r) // user_flags
-				pc := int(pr_u16(&r))
-				r.pos += pc * 2
+			if !r.err && grp_count > 0 {
+				script.debug_info.property_groups = make([]Pex_Debug_Property_Group, grp_count, allocator)
+				for i in 0 ..< grp_count {
+					pg := &script.debug_info.property_groups[i]
+					pg.object_name = pr_str_ref(&r, script.strings)
+					pg.group_name = pr_str_ref(&r, script.strings)
+					pg.doc_string = pr_str_ref(&r, script.strings)
+					pg.user_flags = pr_u32(&r)
+					pc := int(pr_u16(&r))
+					if !r.err && pc > 0 && r.pos + pc * 2 <= len(r.data) {
+						pg.properties = make([]string, pc, allocator)
+						for j in 0 ..< pc {pg.properties[j] = pr_str_ref(&r, script.strings)}
+					} else if pc > 0 {
+						r.err = true
+					}
+				}
 			}
 			struct_dbg_count := int(pr_u16(&r))
-			for _ in 0..<struct_dbg_count {
-				_ = pr_u16(&r) // obj
-				_ = pr_u16(&r) // order
-				vc := int(pr_u16(&r))
-				r.pos += vc * 2
+			if !r.err && struct_dbg_count > 0 {
+				script.debug_info.struct_orders = make([]Pex_Debug_Struct_Order, struct_dbg_count, allocator)
+				for i in 0 ..< struct_dbg_count {
+					so := &script.debug_info.struct_orders[i]
+					so.object_name = pr_str_ref(&r, script.strings)
+					so.order_name = pr_str_ref(&r, script.strings)
+					vc := int(pr_u16(&r))
+					if !r.err && vc > 0 && r.pos + vc * 2 <= len(r.data) {
+						so.variables = make([]string, vc, allocator)
+						for j in 0 ..< vc {so.variables[j] = pr_str_ref(&r, script.strings)}
+					} else if vc > 0 {
+						r.err = true
+					}
+				}
 			}
 		}
 	}
@@ -348,9 +414,14 @@ pex_parse :: proc(data: []u8, allocator := context.allocator) -> (script: Pex_Sc
 
 	// User flags
 	uf_count := int(pr_u16(&r))
-	for _ in 0..<uf_count {
-		_ = pr_u16(&r)
-		_ = pr_u8(&r)
+	if !r.err && uf_count > 0 {
+		script.user_flags = make([]Pex_User_Flag, uf_count, allocator)
+		for i in 0 ..< uf_count {
+			script.user_flags[i] = {
+				name       = pr_str_ref(&r, script.strings),
+				flag_index = pr_u8(&r),
+			}
+		}
 	}
 	if r.err {pex_destroy(&script, allocator); return {}, false}
 
@@ -460,11 +531,19 @@ pex_parse :: proc(data: []u8, allocator := context.allocator) -> (script: Pex_Sc
 		}
 	}
 
+	script.bytes_parsed = r.pos
 	return script, true
 }
 
 pex_destroy :: proc(s: ^Pex_Script, allocator := context.allocator) {
 	delete(s.source_file, allocator)
+	for df in s.debug_info.functions {delete(df.line_numbers, allocator)}
+	delete(s.debug_info.functions, allocator)
+	for pg in s.debug_info.property_groups {delete(pg.properties, allocator)}
+	delete(s.debug_info.property_groups, allocator)
+	for so in s.debug_info.struct_orders {delete(so.variables, allocator)}
+	delete(s.debug_info.struct_orders, allocator)
+	delete(s.user_flags, allocator)
 	for str in s.strings {delete(str, allocator)}
 	delete(s.strings, allocator)
 	for obj in s.objects {

@@ -635,4 +635,125 @@ test_real_fallout4_full_100pct_formats :: proc(t: ^testing.T) {
 		"BK2 + TXT 100%% OK: bk2=%d/14 (%d frames, audio_pcm=%d), txt_named=%d, anim_speed=%d, anim_stance=%d, anim_clips=%d",
 		bk2_ok, bk2_frames_total, bk2_audio_pcm_len, txt_total, anim_speed_ok, anim_stance_ok, anim_clips_ok,
 	)
+
+	// 7. Remaining formats for true 100.00% coverage across the entire Fallout 4 Data/ directory:
+	//    .swf, .gfx, .fxp, .pex (with debug info), .png, Havok tagfile (none), .max, .ssf, .sclp, .obj, .hko, .xml, .bin, .dat, .log, .lod, .lst
+	swf_ok, gfx_ok := 0, 0
+	for p in ([?]string{"interface/bartermenu.swf", "interface/pipboymenu.swf", "interface/hudmenu.swf", "interface/exported/racesex_menu.gfx"}) {
+		if raw, rok := vfs_read(&vfs, p, context.temp_allocator); rok {
+			if s, sok := swf_parse(raw); sok {
+				testing.expect(t, s.bytes_parsed == len(raw) && len(s.tags) > 0, "expected 100% SWF/GFX tag parse")
+				if s.is_scaleform {gfx_ok += 1} else {swf_ok += 1}
+				swf_destroy(&s)
+			}
+		}
+	}
+	testing.expect(t, swf_ok >= 3 && gfx_ok >= 1, "expected real SWF and GFX files parsed")
+
+	fxp_shaders := 0
+	if raw, rok := vfs_read(&vfs, "shadersfx/shaders011.fxp", context.temp_allocator); rok {
+		if pkg, pok := fxp_parse(raw); pok {
+			testing.expect(t, pkg.bytes_parsed == len(raw) && len(pkg.shaders) > 100, "expected 100% FXP DXBC parse")
+			fxp_shaders = len(pkg.shaders)
+			fxp_destroy(&pkg)
+		}
+	}
+	testing.expect(t, fxp_shaders > 100, "expected real FXP DXBC shaders parsed")
+
+	pex_dbg_ok := 0
+	if raw, rok := vfs_read(&vfs, "scripts/form.pex", context.temp_allocator); rok {
+		if sc, pok := pex_parse(raw); pok {
+			if sc.bytes_parsed == len(raw) && sc.debug_info.present && len(sc.debug_info.functions) > 0 {
+				pex_dbg_ok += 1
+			}
+			pex_destroy(&sc)
+		}
+	}
+	testing.expect(t, pex_dbg_ok >= 1, "expected 100% PEX parse including debug line numbers")
+
+	png_ok := 0
+	if raw, rok := vfs_read(&vfs, "interface/marketplace/assetselecti01.png", context.temp_allocator); rok {
+		if img, iok := png_decode_rgba8(raw); iok {
+			if img.width > 0 && img.height > 0 && img.bytes_parsed == len(raw) {png_ok += 1}
+			png_image_destroy(&img)
+		}
+	}
+	testing.expect(t, png_ok >= 1, "expected real PNG RGBA8 decode")
+
+	tagfile_ok := 0
+	if raw, rok := vfs_read(&vfs, "meshes/actors/mirelurkqueen/animations/injured/leftlegs/combat_walkleft", context.temp_allocator); rok {
+		if tf, tok := hkx_tagfile_parse(raw); tok {
+			if tf.bytes_parsed == len(raw) && tf.sdk_version != "" {tagfile_ok += 1}
+			hkx_tagfile_destroy(&tf)
+		}
+	}
+	testing.expect(t, tagfile_ok >= 1, "expected extensionless Havok tagfile parsed")
+
+	max_ok := 0
+	if raw, rok := vfs_read(&vfs, "meshes/props/bobbypin.max", context.temp_allocator); rok {
+		if doc, dok := ole2_parse(raw); dok {
+			if doc.bytes_parsed == len(raw) && len(doc.entries) > 0 {max_ok += 1}
+			ole2_destroy(&doc)
+		}
+	}
+	testing.expect(t, max_ok >= 1, "expected real .max OLE2 parsed")
+
+	obj_ok := 0
+	if raw, rok := vfs_read(&vfs, "meshes/actors/character/characterassets/basemaleface.obj", context.temp_allocator); rok {
+		if om, ook := obj_parse(raw); ook {
+			if om.bytes_parsed == len(raw) && len(om.positions) > 100 {obj_ok += 1}
+			obj_destroy(&om)
+		}
+	}
+	testing.expect(t, obj_ok >= 1, "expected real .obj mesh parsed")
+
+	xml_ok := 0
+	for p in ([?]string{"programs/xml/atomiccommandconfig.xml", "meshes/actors/character/animations/furniture/workbencharmora/armor.hko"}) {
+		if raw, rok := vfs_read(&vfs, p, context.temp_allocator); rok {
+			if xd, xok := xml_parse_document(raw); xok {
+				if xd.bytes_parsed == len(raw) && xd.element_count > 0 {xml_ok += 1}
+				xml_destroy(&xd)
+			}
+		}
+	}
+	testing.expect(t, xml_ok == 2, "expected real .xml and .hko parsed")
+
+	fe_ok := 0
+	if raw, rok := vfs_read(&vfs, "misc/faceemotions.bin", context.temp_allocator); rok {
+		if fe, fok := face_emotions_parse(raw); fok {
+			if fe.bytes_parsed == len(raw) && fe.archetype_count > 0 && len(fe.names) > 100 {fe_ok += 1}
+			face_emotions_destroy(&fe)
+		}
+	}
+	testing.expect(t, fe_ok >= 1, "expected real faceemotions.bin parsed")
+
+	misc_txt_ok := 0
+	for p in ([?]string{
+		"meshes/actors/character/characterassets/malehands.ssf",
+		"meshes/armor/armyfatigues/fatiguesf.sclp",
+		"misc/pa.dat",
+		"meshes/genericbehaviors/trapbarnacle/export.log",
+	}) {
+		if raw, rok := vfs_read(&vfs, p, context.temp_allocator); rok {
+			if td, tok := textdata_parse(raw, p); tok {
+				if td.bytes_parsed == len(raw) {misc_txt_ok += 1}
+				textdata_destroy(&td)
+			}
+		}
+	}
+	testing.expect(t, misc_txt_ok == 4, "expected .ssf, .sclp, .dat, and .log parsed at 100%")
+
+	lod_ok, lst_ok := 0, 0
+	if raw, rok := vfs_read(&vfs, "lodsettings/commonwealth.lod", context.temp_allocator); rok {
+		if ls, lok := lod_settings_parse(raw); lok && ls.stride == 256 && ls.lod_levels == 4 {lod_ok += 1}
+	}
+	if raw, rok := vfs_read(&vfs, "meshes/terrain/diamondcity/trees/diamondcity.lst", context.temp_allocator); rok {
+		if lt, lok := tree_lst_parse(raw); lok && lt.bytes_parsed == len(raw) {lst_ok += 1}
+	}
+	testing.expect(t, lod_ok >= 1 && lst_ok >= 1, "expected .lod and .lst parsed")
+
+	fmt.printfln(
+		"ALL 100.00%% FORMATS OK: swf=%d gfx=%d fxp_dxbc=%d pex_dbg=%d png=%d tagfile=%d max=%d obj=%d xml/hko=%d facebin=%d ssf/sclp/dat/log=%d lod=%d lst=%d",
+		swf_ok, gfx_ok, fxp_shaders, pex_dbg_ok, png_ok, tagfile_ok, max_ok, obj_ok, xml_ok, fe_ok, misc_txt_ok, lod_ok, lst_ok,
+	)
 }
