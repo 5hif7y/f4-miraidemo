@@ -19,6 +19,11 @@
       "width": "100%",
       "height": "100%"
     },
+    "video_bg": {
+      "width": "100%",
+      "height": "100%",
+      "fill": "#ffffffff"
+    },
     "intro_screen": {
       "width": "100%",
       "height": "100%",
@@ -187,7 +192,7 @@
       "height": 192,
       "stroke": "pip_stroke",
       "border": 2,
-      "fill": "#030a05ff"
+      "fill": "#ffffffff"
     }
   },
   "nodes": [
@@ -206,48 +211,89 @@
             {
               "name": "Intro",
               "kind": "Box",
-              "style": "intro_screen",
+              "style": "full_root",
               "children": [
                 {
-                  "name": "intro_phase_sw",
-                  "kind": "Switcher",
-                  "bind_value": "F4_Menu.intro_phase",
+                  "name": "intro_video",
+                  "kind": "Image",
+                  "style": "video_bg",
+                  "bind_image": "F4_Menu.video_tex",
+                  "bind_visible": "F4_Menu.has_video"
+                },
+                {
+                  "name": "intro_fallback",
+                  "kind": "Box",
+                  "float": {"to": "Parent"},
+                  "style": "intro_screen",
+                  "bind_visible": "!F4_Menu.has_video",
                   "children": [
                     {
-                      "name": "StudioCard",
-                      "kind": "Box",
-                      "align_x": "center",
-                      "direction": "column",
-                      "gap": 12,
+                      "name": "intro_phase_sw",
+                      "kind": "Switcher",
+                      "bind_value": "F4_Menu.intro_phase",
                       "children": [
-                        {"name": "studio_hdr", "kind": "Text", "style": "intro_studio", "text": "BETHESDA GAME STUDIOS"},
-                        {"name": "studio_sub", "kind": "Text", "style": "intro_sub", "text": "PRESENTS"}
-                      ]
-                    },
-                    {
-                      "name": "StandbyCard",
-                      "kind": "Box",
-                      "style": "intro_standby_box",
-                      "children": [
-                        {"name": "standby_hdr", "kind": "Text", "style": "intro_standby", "text": "PLEASE STAND BY"},
-                        {"name": "standby_rule", "kind": "Box", "style": "menu_rule"},
-                        {"name": "standby_logo", "kind": "Text", "style": "intro_logo", "text": "FALLOUT 4"},
-                        {"name": "standby_sub", "kind": "Text", "style": "intro_sub", "text": "WAR. WAR NEVER CHANGES."}
+                        {
+                          "name": "StudioCard",
+                          "kind": "Box",
+                          "align_x": "center",
+                          "direction": "column",
+                          "gap": 12,
+                          "children": [
+                            {"name": "studio_hdr", "kind": "Text", "style": "intro_studio", "text": "BETHESDA GAME STUDIOS"},
+                            {"name": "studio_sub", "kind": "Text", "style": "intro_sub", "text": "PRESENTS"}
+                          ]
+                        },
+                        {
+                          "name": "StandbyCard",
+                          "kind": "Box",
+                          "style": "intro_standby_box",
+                          "children": [
+                            {"name": "standby_hdr", "kind": "Text", "style": "intro_standby", "text": "PLEASE STAND BY"},
+                            {"name": "standby_rule", "kind": "Box", "style": "menu_rule"},
+                            {"name": "standby_logo", "kind": "Text", "style": "intro_logo", "text": "FALLOUT 4"},
+                            {"name": "standby_sub", "kind": "Text", "style": "intro_sub", "text": "WAR. WAR NEVER CHANGES."}
+                          ]
+                        }
                       ]
                     }
                   ]
                 },
-                {"name": "btn_skip_intro", "kind": "Button", "style": "skip_btn", "text": "PRESS ENTER, SPACE OR CLICK TO SKIP", "flags": ["Focus_First"], "set": {"F4_Menu.action": "SkipIntro"}}
+                {
+                  "name": "intro_skip_bar",
+                  "kind": "Box",
+                  "float": {"to": "Parent"},
+                  "width": "100%",
+                  "height": "100%",
+                  "padding": [32, 28],
+                  "align_x": "start",
+                  "align_y": "end",
+                  "children": [
+                    {"name": "btn_skip_intro", "kind": "Button", "style": "skip_btn", "text": "PRESS ENTER, SPACE OR CLICK TO SKIP", "flags": ["Focus_First"], "set": {"F4_Menu.action": "SkipIntro"}}
+                  ]
+                }
               ]
             },
             {
               "name": "MainMenu",
               "kind": "Box",
-              "style": "main_menu_layout",
+              "style": "full_root",
               "children": [
-                {"name": "mm_logo", "kind": "Text", "style": "main_logo", "text": "FALLOUT 4"},
                 {
-                  "name": "mm_card",
+                  "name": "mm_video",
+                  "kind": "Image",
+                  "style": "video_bg",
+                  "bind_image": "F4_Menu.video_tex",
+                  "bind_visible": "F4_Menu.has_video"
+                },
+                {
+                  "name": "mm_overlay",
+                  "kind": "Box",
+                  "float": {"to": "Parent"},
+                  "style": "main_menu_layout",
+                  "children": [
+                    {"name": "mm_logo", "kind": "Text", "style": "main_logo", "text": "FALLOUT 4"},
+                    {
+                      "name": "mm_card",
                   "kind": "Box",
                   "style": "main_card",
                   "children": [
@@ -339,6 +385,8 @@
                         }
                       ]
                     }
+                  ]
+                }
                   ]
                 }
               ]

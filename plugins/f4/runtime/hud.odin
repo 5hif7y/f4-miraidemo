@@ -98,6 +98,10 @@ f4_profile_timings :: proc(
 			case "medium": render.graphics_preset_apply(settings, .Medium)
 			case "high":   render.graphics_preset_apply(settings, .High)
 			case "ultra":  render.graphics_preset_apply(settings, .Ultra)
+			case:
+				// Default to High (256 DDGI probes / 32k rays -> 65+ FPS vs Ultra's 512 probes / 131k rays -> 10 FPS).
+				// Players can still switch live to Ultra/Medium/Low in SETTINGS or via F4_PRESET.
+				render.graphics_preset_apply(settings, .High)
 			}
 			if os.get_env("F4_NATIVE_RES", context.temp_allocator) == "1" {
 				settings.resolution = render.RESOLUTION_NATIVE

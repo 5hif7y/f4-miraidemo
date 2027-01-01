@@ -81,6 +81,8 @@ F4_Menu :: struct {
 	page:         i32, // 0=Home, 1=Load, 2=Settings, 3=Controls
 	action:       F4_Menu_Action,
 	save_count:   i32,
+	has_video:    bool,
+	video_tex:    base.Asset_Id,
 	load_thumb:   base.Asset_Id,
 	continue_sub: [80]u8 `mirai:"text"`,
 	title_sub:    [64]u8 `mirai:"text"`,
@@ -131,6 +133,10 @@ g_ui_env_applied: bool
 g_frontend_booted: bool
 @(private="file")
 g_intro_start_tick: otime.Tick
+@(private="file")
+g_bk2_last_tick: otime.Tick
+@(private="file")
+g_bk2_accum_s: f32
 @(private="file")
 g_intro_audio_started: bool
 @(private="file")
@@ -349,6 +355,62 @@ stop_frontend_music :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
 }
 
 @(private="file")
+switch_frontend_video :: proc(cache: ^F4_Cache, menu: ^F4_Menu, assets: ^host.Assets, kind: i32) {
+	if cache == nil || menu == nil {return}
+	if cache.bk2_active_kind == kind {return}
+	port.bk2_player_close(&cache.bk2_player)
+	cache.bk2_active_kind = 0
+	menu.has_video = false
+	g_bk2_accum_s = 0
+	g_bk2_last_tick = otime.tick_now()
+
+	if kind == 0 || cache.folder == "" || assets == nil {return}
+	filename := kind == 1 ? "GameIntro_V3_B.bk2" : "MainMenuLoop.bk2"
+	loop := kind == 2
+	path := fmt.tprintf("%s/Data/Video/%s", cache.folder, filename)
+	if p, ok := port.bk2_player_open(path, loop = loop, half_res = true); ok {
+		cache.bk2_player = p
+		cache.bk2_active_kind = kind
+		if port.bk2_player_step_frame(&cache.bk2_player) {
+			if cache.bk2_tex == {} {
+				if tid, tok := host.assets_texture_generate(assets, cache.bk2_player.rgba_buf, cache.bk2_player.out_w, cache.bk2_player.out_h, true, "f4_bk2_video"); tok {
+					cache.bk2_tex = tid
+				}
+			} else {
+				_ = host.assets_texture_regenerate(assets, cache.bk2_tex, cache.bk2_player.rgba_buf, cache.bk2_player.out_w, cache.bk2_player.out_h, true, "f4_bk2_video")
+			}
+			if cache.bk2_tex != {} {
+				menu.video_tex = cache.bk2_tex
+				menu.has_video = true
+			}
+		}
+		fmt.printfln("[f4] BK2 video started: %s (%dx%d -> %dx%d @ %.1f fps, %d frames)",
+			filename, cache.bk2_player.bk.width, cache.bk2_player.bk.height,
+			cache.bk2_player.out_w, cache.bk2_player.out_h, cache.bk2_player.fps, len(cache.bk2_player.bk.frames))
+	}
+}
+
+@(private="file")
+tick_frontend_video :: proc(cache: ^F4_Cache, menu: ^F4_Menu, assets: ^host.Assets) {
+	if cache == nil || menu == nil || assets == nil || !cache.bk2_player.open || cache.bk2_tex == {} {return}
+	now := otime.tick_now()
+	dt := f32(otime.duration_seconds(otime.tick_diff(g_bk2_last_tick, now)))
+	g_bk2_last_tick = now
+	if dt < 0 || dt > 0.25 {dt = 1.0 / 30.0}
+	g_bk2_accum_s += dt
+	frame_dur := cache.bk2_player.fps > 1.0 ? (1.0 / cache.bk2_player.fps) : (1.0 / 30.0)
+	if g_bk2_accum_s >= frame_dur {
+		g_bk2_accum_s -= frame_dur
+		if g_bk2_accum_s > frame_dur * 2.0 {g_bk2_accum_s = 0}
+		if port.bk2_player_step_frame(&cache.bk2_player) {
+			_ = host.assets_texture_regenerate(assets, cache.bk2_tex, cache.bk2_player.rgba_buf, cache.bk2_player.out_w, cache.bk2_player.out_h, true, "f4_bk2_video")
+			menu.video_tex = cache.bk2_tex
+			menu.has_video = true
+		}
+	}
+}
+
+@(private="file")
 start_intro_audio :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
 	if cache == nil || m == nil || g_intro_audio_started {return}
 	g_intro_audio_started = true
@@ -438,14 +500,19 @@ f4_ui_controller :: proc(
 			menu.intro_phase = 0
 			menu.page = 0
 			g_intro_start_tick = otime.tick_now()
+			switch_frontend_video(cache, menu, assets, 1) // GameIntro_V3_B.bk2
 			start_intro_audio(cache, m)
 		}
 	}
 
-	// Advance Intro sequence using real wall-clock time (Bethesda Game Studios -> Fallout 4 Please Stand By -> Main Menu)
+	// Stream active Bink 2 video frames for Intro (GameIntro_V3_B.bk2) and Main Menu (MainMenuLoop.bk2)
+	if menu.open && (menu.mode == 0 || menu.mode == 1) {
+		tick_frontend_video(cache, menu, assets)
+	}
+
+	// Advance Intro sequence (real GameIntro_V3_B.bk2 playback -> MainMenuLoop.bk2 + mus_maintheme.xwm)
 	if menu.open && menu.mode == 0 {
 		elapsed := f32(otime.duration_seconds(otime.tick_since(g_intro_start_tick)))
-		// Allow skipping intro immediately with Enter, Space, Escape, or Left Mouse Click
 		skip_now := false
 		if app != nil && app.platform != nil {
 			pf := platform.input_frame(app.platform)
@@ -453,9 +520,12 @@ f4_ui_controller :: proc(
 				skip_now = true
 			}
 		}
-		if skip_now || elapsed >= 9.5 {
+		video_done := cache.bk2_active_kind == 1 && cache.bk2_player.finished
+		fallback_done := cache.bk2_active_kind != 1 && elapsed >= 9.5
+		if skip_now || video_done || fallback_done {
 			menu.mode = 1
 			menu.page = 0
+			switch_frontend_video(cache, menu, assets, 2) // MainMenuLoop.bk2
 			start_main_theme(cache, m)
 		} else if elapsed < 4.5 {
 			menu.intro_phase = 0
@@ -471,6 +541,7 @@ f4_ui_controller :: proc(
 			menu.open = true
 			menu.mode = 1
 			menu.page = 0
+			switch_frontend_video(cache, menu, assets, 2)
 			start_main_theme(cache, m)
 		} else if os.get_env("F4_OPEN_PIPBOY", context.temp_allocator) == "1" {
 			pipboy.open = true
@@ -490,6 +561,7 @@ f4_ui_controller :: proc(
 			// Skip intro directly to Main Menu
 			menu.mode = 1
 			menu.page = 0
+			switch_frontend_video(cache, menu, assets, 2)
 			start_main_theme(cache, m)
 		} else if pipboy.open {
 			pipboy.open = false
@@ -537,9 +609,11 @@ f4_ui_controller :: proc(
 		case .SkipIntro:
 			menu.mode = 1
 			menu.page = 0
+			switch_frontend_video(cache, menu, assets, 2)
 			start_main_theme(cache, m)
 		case .Continue:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			if menu.save_count > 0 {
 				load_fos_slot(cache, commands, players, 0, hud)
@@ -548,6 +622,7 @@ f4_ui_controller :: proc(
 			menu.open = false
 		case .NewGame:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			fast_travel_to(cache, commands, players, "Sanctuary Hills", {-73000.0, 90000.0, 7400.0}, -18, 22, hud)
 			menu.mode = 2
@@ -556,38 +631,45 @@ f4_ui_controller :: proc(
 			cache.in_frontend = true
 			menu.mode = 1
 			menu.page = 0
+			switch_frontend_video(cache, menu, assets, 2)
 			g_main_theme_started = false
 			start_main_theme(cache, m)
 		case .Resume:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			menu.open = false
 		case .Load0:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 0, hud)
 			menu.mode = 2
 			menu.open = false
 		case .Load1:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 1, hud)
 			menu.mode = 2
 			menu.open = false
 		case .Load2:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 2, hud)
 			menu.mode = 2
 			menu.open = false
 		case .Load3:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 3, hud)
 			menu.mode = 2
 			menu.open = false
 		case .Load4:
 			stop_frontend_music(cache, m)
+			switch_frontend_video(cache, menu, assets, 0)
 			cache.in_frontend = false
 			load_fos_slot(cache, commands, players, 4, hud)
 			menu.mode = 2

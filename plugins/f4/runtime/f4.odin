@@ -81,6 +81,9 @@ F4_Cache :: struct {
 	fire_anim:            f32,
 	save_paths:           [5]string,
 	save_thumbs:          [5]base.Asset_Id,
+	bk2_player:           port.BK2_Video_Player,
+	bk2_tex:              base.Asset_Id,
+	bk2_active_kind:      i32, // 0=none, 1=GameIntro_V3_B.bk2, 2=MainMenuLoop.bk2
 	mswp_cache:           map[u32][]port.Material_Swap_Entry,
 	tex_ids:        map[string]base.Asset_Id,
 	mat_ids:        map[string]base.Asset_Id,
@@ -136,6 +139,8 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	port.hkx_animation_destroy(&cache.anim_wpn_walk)
 	port.hkx_animation_destroy(&cache.anim_wpn_run)
 	for sp in cache.save_paths {delete(sp)}
+	port.bk2_player_close(&cache.bk2_player)
+	cache.bk2_active_kind = 0
 	for k, _ in cache.tex_ids {delete(k)}
 	delete(cache.tex_ids)
 	for k, _ in cache.mat_ids {delete(k)}

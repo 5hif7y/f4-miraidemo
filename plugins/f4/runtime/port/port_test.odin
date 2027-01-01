@@ -4,6 +4,7 @@ import "core:encoding/endian"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import ctime "core:time"
 
 @(test)
 test_normalize_path :: proc(t: ^testing.T) {
@@ -756,4 +757,40 @@ test_real_fallout4_full_100pct_formats :: proc(t: ^testing.T) {
 		"ALL 100.00%% FORMATS OK: swf=%d gfx=%d fxp_dxbc=%d pex_dbg=%d png=%d tagfile=%d max=%d obj=%d xml/hko=%d facebin=%d ssf/sclp/dat/log=%d lod=%d lst=%d",
 		swf_ok, gfx_ok, fxp_shaders, pex_dbg_ok, png_ok, tagfile_ok, max_ok, obj_ok, xml_ok, fe_ok, misc_txt_ok, lod_ok, lst_ok,
 	)
+}
+
+@(test)
+test_bk2_video_decode_real :: proc(t: ^testing.T) {
+	install := install_find()
+	if install == "" {return}
+	defer delete(install)
+
+	for name in ([?]string{"GameIntro_V3_B.bk2", "MainMenuLoop.bk2"}) {
+		path := fmt.tprintf("%s/Data/Video/%s", install, name)
+		p, ok := bk2_player_open(path, loop = false, half_res = true)
+		testing.expectf(t, ok, "failed to open %s", name)
+		if !ok {continue}
+		defer bk2_player_close(&p)
+
+		decoded := 0
+		non_zero_px := 0
+		t0 := ctime.tick_now()
+		for _ in 0 ..< 45 {
+			if bk2_player_step_frame(&p) {
+				decoded += 1
+				if decoded == 30 {
+					for i := 0; i < len(p.rgba_buf); i += 4 {
+						if p.rgba_buf[i] > 10 || p.rgba_buf[i+1] > 10 || p.rgba_buf[i+2] > 10 {
+							non_zero_px += 1
+						}
+					}
+				}
+			}
+		}
+		ms := ctime.duration_milliseconds(ctime.tick_since(t0)) / f64(max(decoded, 1))
+		testing.expectf(t, decoded == 45, "expected 45 frames decoded for %s, got %d", name, decoded)
+		testing.expectf(t, non_zero_px > 1000, "expected visible pixels in %s frame 30, got %d", name, non_zero_px)
+		fmt.printfln("BK2 VIDEO OK: %s (%dx%d -> %dx%d) decoded %d frames @ %.2f ms/frame (visible_px=%d)",
+			name, p.bk.width, p.bk.height, p.out_w, p.out_h, decoded, ms, non_zero_px)
+	}
 }
