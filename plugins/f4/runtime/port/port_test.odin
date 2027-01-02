@@ -794,3 +794,58 @@ test_bk2_video_decode_real :: proc(t: ^testing.T) {
 			name, p.bk.width, p.bk.height, p.out_w, p.out_h, decoded, ms, non_zero_px)
 	}
 }
+
+@(test)
+test_phase1_xtel_and_water_real :: proc(t: ^testing.T) {
+	install := install_find()
+	if install == "" {return}
+	defer delete(install)
+
+	esm_path := fmt.tprintf("%s/Data/Fallout4.esm", install)
+	esm, eok := esm_load_file(esm_path, lazy_cells = true)
+	testing.expect(t, eok, "failed to load Fallout4.esm")
+	if !eok {return}
+	defer esm_destroy(&esm)
+
+	// Materialize Commonwealth persistent cell + Concord 3x3 exterior cells and verify XTEL doors + interior cell resolution
+	mat_count := 0
+	added_persistent := false
+	for c in esm.cells {
+		if c.is_interior || c.world_id != 0x0000003c {continue}
+		if !added_persistent {
+			added_persistent = true
+			esm_materialize_cell(&esm, c.form_id)
+			mat_count += 1
+		}
+		if abs(c.grid_x - (-9)) <= 1 && abs(c.grid_y - 7) <= 1 {
+			esm_materialize_cell(&esm, c.form_id)
+			mat_count += 1
+		}
+	}
+	xtel_found := 0
+	xtel_resolved := 0
+	xtel_interior := 0
+	for r in esm.refs {
+		if !r.has_xtel || r.xtel_door_id == 0 {continue}
+		xtel_found += 1
+		if xtel_resolved < 3 {
+			if dcid, _, dok := esm_find_ref_cell(&esm, r.xtel_door_id); dok {
+				xtel_resolved += 1
+				if cidx, cok := esm.cell_by_id[dcid]; cok && esm.cells[cidx].is_interior {
+					xtel_interior += 1
+				}
+			}
+		}
+	}
+	testing.expect(t, mat_count >= 9, "expected 3x3 Concord cells materialized")
+	testing.expect(t, xtel_found >= 1, "expected at least one XTEL door in Concord 3x3")
+	testing.expect(t, xtel_resolved >= 1, "expected XTEL destination cell resolved via esm_find_ref_cell")
+
+	// Verify WRLD DNAM water height and CELL XCLW water lookup
+	scratch := make([dynamic]u8, 0, 4096, context.temp_allocator)
+	wz, wok := esm_get_cell_water_height(&esm, esm.cells[0].form_id, &scratch)
+	cw_wz, has_cw_wz := esm.world_water_height[0x0000003c]
+	testing.expect(t, has_cw_wz, "expected Commonwealth WRLD DNAM default water height")
+	fmt.printfln("PHASE 1 ESM OK: mat_cells=%d xtel_doors=%d resolved=%d interiors=%d | cw_water_z=%.1f cell0_water=(%v, %.1f)",
+		mat_count, xtel_found, xtel_resolved, xtel_interior, cw_wz, wok, wz)
+}

@@ -81,6 +81,71 @@ fo4_to_mirai_pos :: #force_inline proc(p, origin: [3]f32) -> [3]f32 {
 }
 
 @(private="package")
+mirai_to_fo4_pos :: #force_inline proc(p, origin: [3]f32) -> [3]f32 {
+	inv := 1.0 / FO4_TO_METERS
+	return {origin.x + p.x * inv, origin.y - p.z * inv, origin.z + p.y * inv}
+}
+
+@(private="file")
+track_cell_entity :: proc(cache: ^F4_Cache, cell_id: u32, e: core.Entity) {
+	if ents, ok := &cache.cell_ents[cell_id]; ok {
+		append(ents, e)
+	} else {
+		arr := make([dynamic]core.Entity, 0, 32)
+		append(&arr, e)
+		cache.cell_ents[cell_id] = arr
+	}
+}
+
+@(private="package")
+f4_clear_world_state :: proc(cache: ^F4_Cache, commands: core.Commands, players: ^core.Table(F4_Player)) {
+	for e in cache.spawned_ents {core.commands_destroy(commands, e)}
+	clear(&cache.spawned_ents)
+	for _, ents in cache.cell_ents {
+		for e in ents {core.commands_destroy(commands, e)}
+		delete(ents)
+	}
+	clear(&cache.cell_ents)
+	clear(&cache.cell_colliders)
+	for e in cache.lod_ents {core.commands_destroy(commands, e)}
+	clear(&cache.lod_ents)
+	for e in cache.rig_ents {core.commands_destroy(commands, e)}
+	clear(&cache.rig_ents)
+	cache.sun_ent = {}
+	cache.sky_ent = {}
+	cache.vol_ent = {}
+	clear(&cache.player_visual_ents)
+	clear(&cache.weapon_ents)
+	f4_player_skins_free(cache)
+	clear(&cache.active_cells)
+	clear(&cache.active_cell_set)
+	clear(&cache.loaded_land_cells)
+	clear(&cache.pending_refs)
+	clear(&cache.pending_actors)
+	clear(&cache.pending_lands)
+	for lr in cache.pending_lods {delete(lr.path)}
+	clear(&cache.pending_lods)
+	clear(&cache.fos_disabled_refs)
+	cache.world_ready = false
+	cache.player_visual_built = false
+	cache.has_water_level = false
+	cache.player_swimming = false
+	cache.refs_spawned = 0
+	cache.lands_built = 0
+	cache.lods_built = 0
+	cache.lights_spawned = 0
+	cache.npcs_spawned = 0
+	cache.colliders_built = 0
+	if players != nil {
+		pit := core.rows(players)
+		for pe, _ in core.each(&pit) {
+			core.commands_destroy(commands, pe)
+		}
+	}
+	cache.player_spawned = false
+}
+
+@(private="package")
 fo4_to_mirai_vec :: #force_inline proc(v: [3]f32) -> [3]f32 {
 	return {v.x, v.z, -v.y}
 }
@@ -152,6 +217,18 @@ ensure_base_materials :: proc(cache: ^F4_Cache, assets: ^host.Assets) {
 		info.roughness = 0.65
 		if id, ok := host.assets_material_generate(assets, info); ok {
 			cache.npc_mat = id
+		}
+	}
+	if cache.water_mat == {} {
+		info := asset.MATERIAL_DEFAULTS
+		info.base_color = {0.05, 0.14, 0.16}
+		info.opacity = 0.76
+		info.alpha_mode = .Blend
+		info.roughness = 0.08
+		info.metallic = 0.10
+		info.ior = 1.333
+		if id, ok := host.assets_material_generate(assets, info); ok {
+			cache.water_mat = id
 		}
 	}
 }
@@ -575,6 +652,7 @@ build_land_chunk :: proc(
 
 	base_x := f32(cell.grid_x) * FO4_CELL_UNITS
 	base_y := f32(cell.grid_y) * FO4_CELL_UNITS
+	min_land_z := f32(1e9)
 
 	for gy in 0 ..< N {
 		for gx in 0 ..< N {
@@ -582,6 +660,7 @@ build_land_chunk :: proc(
 			fx := base_x + f32(gx) * FO4_LAND_STEP_UNITS
 			fy := base_y + f32(gy) * FO4_LAND_STEP_UNITS
 			fz := full.heights[vi]
+			if fz < min_land_z {min_land_z = fz}
 			pos[vi] = fo4_to_mirai_pos({fx, fy, fz}, cache.origin_fo4)
 			uvs[vi] = {f32(gx) * 0.5, f32(gy) * 0.5} // 16 tiles per 32-quad cell
 			if full.has_normals {
@@ -600,27 +679,37 @@ build_land_chunk :: proc(
 		}
 	}
 
-	// Pick dominant LTEX per quadrant (BTXT base, overridden by ATXT layer if dominant)
-	quad_ltex := full.base_textures
-	for q in 0 ..< 4 {
-		best_sum := f32(0)
-		best_id := u32(0)
-		for layer in full.alpha_layers {
-			if int(layer.quadrant) != q || layer.texture_id == 0 {continue}
-			s := f32(0)
-			for op in layer.opacity {s += op}
-			if s > best_sum {
-				best_sum = s
-				best_id = layer.texture_id
-			}
+	// Build multi-layer ATXT/BTXT material palette (up to 16 distinct LTEX materials per cell)
+	MAX_LAND_SLOTS :: 16
+	palette_ids: [MAX_LAND_SLOTS]u32
+	slots: [MAX_LAND_SLOTS]base.Asset_Id
+	num_slots := 0
+	find_or_add_slot :: proc(
+		cache: ^F4_Cache, assets: ^host.Assets, scratch: ^[dynamic]u8,
+		palette_ids: ^[MAX_LAND_SLOTS]u32, slots: ^[MAX_LAND_SLOTS]base.Asset_Id, num_slots: ^int, ltex_id: u32,
+	) -> u32 {
+		for s in 0 ..< num_slots^ {
+			if palette_ids[s] == ltex_id {return u32(s)}
 		}
-		if quad_ltex[q] == 0 || best_sum > 140.0 {
-			if best_id != 0 {quad_ltex[q] = best_id}
+		if num_slots^ < MAX_LAND_SLOTS {
+			s := num_slots^
+			palette_ids[s] = ltex_id
+			slots[s] = get_or_load_land_material(cache, assets, ltex_id, scratch)
+			num_slots^ += 1
+			return u32(s)
 		}
+		return 0
 	}
-	slots: [4]base.Asset_Id
+
+	base_slot: [4]u32
 	for q in 0 ..< 4 {
-		slots[q] = get_or_load_land_material(cache, assets, quad_ltex[q], &scratch)
+		base_slot[q] = find_or_add_slot(cache, assets, &scratch, &palette_ids, &slots, &num_slots, full.base_textures[q])
+	}
+	layer_slots := make([]u32, len(full.alpha_layers), context.temp_allocator)
+	for layer, li in full.alpha_layers {
+		if layer.texture_id != 0 {
+			layer_slots[li] = find_or_add_slot(cache, assets, &scratch, &palette_ids, &slots, &num_slots, layer.texture_id)
+		}
 	}
 
 	num_quads := (N - 1) * (N - 1)
@@ -637,9 +726,28 @@ build_land_chunk :: proc(
 			idx[k+0], idx[k+1], idx[k+2] = i00, i10, i11
 			idx[k+3], idx[k+4], idx[k+5] = i00, i11, i01
 			k += 6
-			q := u32((gy >= 16 ? 2 : 0) + (gx >= 16 ? 1 : 0))
-			tri_mats[tk+0] = q
-			tri_mats[tk+1] = q
+
+			q := (gy >= 16 ? 2 : 0) + (gx >= 16 ? 1 : 0)
+			lx := gx - ((q & 1) * 16)
+			ly := gy - ((q >> 1) * 16)
+			p00 := ly * 17 + lx
+			p10 := ly * 17 + lx + 1
+			p01 := (ly + 1) * 17 + lx
+			p11 := (ly + 1) * 17 + lx + 1
+
+			// Evaluate per-quad ATXT/VTXT alpha layers over the BTXT base texture
+			chosen_slot := base_slot[q]
+			best_op := f32(0.42)
+			for layer, li in full.alpha_layers {
+				if int(layer.quadrant) != q || layer.texture_id == 0 {continue}
+				op := 0.25 * (layer.opacity[p00] + layer.opacity[p10] + layer.opacity[p01] + layer.opacity[p11])
+				if op >= best_op {
+					best_op = op
+					chosen_slot = layer_slots[li]
+				}
+			}
+			tri_mats[tk+0] = chosen_slot
+			tri_mats[tk+1] = chosen_slot
 			tk += 2
 		}
 	}
@@ -661,7 +769,7 @@ build_land_chunk :: proc(
 		collision = true,
 		label     = fmt.tprintf("land_%d_%d", cell.grid_x, cell.grid_y),
 	}
-	mesh_id, ok := host.assets_mesh_generate(assets, m, slots[:], nil, opts)
+	mesh_id, ok := host.assets_mesh_generate(assets, m, slots[:num_slots], nil, opts)
 	if !ok {return}
 
 	e := core.commands_create(commands)
@@ -677,8 +785,45 @@ build_land_chunk :: proc(
 		shadows = true,
 	})
 	core.commands_add(commands, e, phys.collider_mesh())
-	append(&cache.spawned_ents, e)
+	track_cell_entity(cache, cell.form_id, e)
 	cache.lands_built += 1
+
+	// Spawn water plane for cells whose terrain dips below CELL XCLW / WRLD DNAM water height
+	if cache.water_mat != {} {
+		if water_z, has_w := port.esm_get_cell_water_height(&cache.esm, cell.form_id, &scratch); has_w && min_land_z < water_z {
+			if cell.form_id == cache.current_cell_id || !cache.has_water_level {
+				cache.water_height_mirai = (water_z - cache.origin_fo4.z) * FO4_TO_METERS
+				cache.has_water_level = true
+			}
+			wpos := [4]mg.Vec3{
+				fo4_to_mirai_pos({base_x, base_y, water_z}, cache.origin_fo4),
+				fo4_to_mirai_pos({base_x + FO4_CELL_UNITS, base_y, water_z}, cache.origin_fo4),
+				fo4_to_mirai_pos({base_x + FO4_CELL_UNITS, base_y + FO4_CELL_UNITS, water_z}, cache.origin_fo4),
+				fo4_to_mirai_pos({base_x, base_y + FO4_CELL_UNITS, water_z}, cache.origin_fo4),
+			}
+			wnrm := [4]mg.Vec3{{0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}}
+			wuv := [4]mg.Vec2{{0, 0}, {8, 0}, {8, 8}, {0, 8}}
+			widx := [6]u32{0, 1, 2, 0, 2, 3}
+			wm := mg.Mesh{positions = wpos[:], normals = wnrm[:], uvs = wuv[:], indices = widx[:]}
+			wmats := [1]base.Asset_Id{cache.water_mat}
+			wopts := host.Mesh_Generate_Options{no_lods = true, collision = false, label = fmt.tprintf("water_%d_%d", cell.grid_x, cell.grid_y)}
+			if wmid, wok := host.assets_mesh_generate(assets, wm, wmats[:], nil, wopts); wok {
+				we := core.commands_create(commands)
+				core.commands_add(commands, we, core.Transient{})
+				core.commands_add(commands, we, core.Transform{
+					position = {0, 0, 0},
+					rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
+					scale    = {1, 1, 1},
+				})
+				core.commands_add(commands, we, render.Mesh_Renderer{
+					mesh    = wmid,
+					shape   = .None,
+					shadows = false,
+				})
+				track_cell_entity(cache, cell.form_id, we)
+			}
+		}
+	}
 }
 
 @(private="file")
@@ -698,7 +843,25 @@ select_initial_world :: proc(
 
 	target_cell: port.Cell_Info
 	found := false
-	if cache.has_fos && cache.fos.has_player_loc {
+	if cache.target_cell_override != 0 {
+		if cidx, cok := cache.esm.cell_by_id[cache.target_cell_override]; cok {
+			target_cell = cache.esm.cells[cidx]
+			found = true
+		}
+	}
+	if !found && cache.has_pos_override {
+		px_gx := i32(math.floor(cache.target_pos_override.x / FO4_CELL_UNITS))
+		py_gy := i32(math.floor(cache.target_pos_override.y / FO4_CELL_UNITS))
+		for c in cache.esm.cells {
+			if c.is_interior {continue}
+			if (cache.world_id == 0 || c.world_id == cache.world_id) && c.grid_x == px_gx && c.grid_y == py_gy {
+				target_cell = c
+				found = true
+				break
+			}
+		}
+	}
+	if !found && cache.has_fos && cache.fos.has_player_loc {
 		// Derive exact exterior cell grid from saved player_pos (handles cell-boundary saves accurately)
 		px_gx := i32(math.floor(cache.fos.player_pos.x / FO4_CELL_UNITS))
 		py_gy := i32(math.floor(cache.fos.player_pos.y / FO4_CELL_UNITS))
@@ -748,13 +911,43 @@ select_initial_world :: proc(
 	if !found {return}
 
 	cache.world_id = target_cell.world_id
+	cache.current_cell_id = target_cell.form_id
+	cache.in_interior = target_cell.is_interior
+	cache.stream_radius = radius
+	cache.persistent_cell_id = 0
 	cache.center_gx = target_cell.grid_x
 	cache.center_gy = target_cell.grid_y
+	cache.current_cell_light = {}
 
-	// Floating origin at center of target cell
+	// Initialize live GameHour and weather cycle list once
+	if !cache.game_hour_init {
+		cache.game_hour_init = true
+		cache.game_hour = (cache.has_fos && cache.fos.has_game_hour) ? math.mod(cache.fos.game_hour, 24.0) : f32(14.0)
+		if cache.game_hour < 0 {cache.game_hour += 24.0}
+		if cache.has_fos && cache.fos.weather_id != 0 {
+			cache.active_weather_id = cache.fos.weather_id
+		}
+	}
+	if len(cache.weather_ids) == 0 {
+		for rec in cache.esm.records {
+			if rec.kind != port.TAG_WTHR || rec.edid == "" {continue}
+			low := strings.to_lower(rec.edid, context.temp_allocator)
+			if low == "commonwealthclear" || low == "commonwealthovercast" || low == "commonwealthrain" || low == "commonwealthradstorm" {
+				append(&cache.weather_ids, rec.form_id)
+			}
+		}
+	}
+
+	// Floating origin at center of target cell (or teleport / saved position)
 	if target_cell.is_interior {
-		cache.origin_fo4 = {0, 0, 0}
+		cache.origin_fo4 = cache.has_pos_override ? cache.target_pos_override : [3]f32{0, 0, 0}
 		append(&cache.active_cells, target_cell.form_id)
+		if crec, crok := port.esm_find_by_id(&cache.esm, target_cell.form_id); crok {
+			lscratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
+			if cl, clok := port.esm_decode_cell_lighting(&cache.esm, crec, &lscratch); clok {
+				cache.current_cell_light = cl
+			}
+		}
 	} else {
 		cache.origin_fo4 = {
 			(f32(target_cell.grid_x) + 0.5) * FO4_CELL_UNITS,
@@ -768,6 +961,7 @@ select_initial_world :: proc(
 			if c.is_interior || c.world_id != cache.world_id {continue}
 			if !added_persistent {
 				added_persistent = true
+				cache.persistent_cell_id = c.form_id
 				if abs(c.grid_x - cache.center_gx) > radius || abs(c.grid_y - cache.center_gy) > radius {
 					append(&cache.active_cells, c.form_id)
 				}
@@ -780,8 +974,11 @@ select_initial_world :: proc(
 
 	// Build active cell set and materialize deferred CELL child GRUPs on demand
 	active_set := make(map[u32]bool, len(cache.active_cells) * 2, context.temp_allocator)
+	clear(&cache.active_cell_set)
+	clear(&cache.loaded_land_cells)
 	for cid in cache.active_cells {
 		active_set[cid] = true
+		cache.active_cell_set[cid] = true
 		port.esm_materialize_cell(&cache.esm, cid)
 	}
 
@@ -846,11 +1043,14 @@ select_initial_world :: proc(
 	slice.sort_by(land_dists[:], proc(a, b: Land_Dist) -> bool {return a.d2 > b.d2})
 	for ld in land_dists {
 		append(&cache.pending_lands, ld.idx)
+		cache.loaded_land_cells[cache.esm.lands[ld.idx].cell_id] = true
 	}
 	if origin_z_cnt > 0 {
 		cache.origin_fo4.z = origin_z_sum / f32(origin_z_cnt)
 	}
-	if cache.has_fos && cache.fos.has_player_loc {
+	if cache.has_pos_override {
+		cache.origin_fo4 = cache.target_pos_override
+	} else if cache.has_fos && cache.fos.has_player_loc {
 		cache.origin_fo4 = cache.fos.player_pos
 	}
 
@@ -972,25 +1172,10 @@ select_initial_world :: proc(
 }
 
 @(private="file")
-ensure_default_scene_rig :: proc(
-	cache: ^F4_Cache,
-	commands: core.Commands,
-	cameras: ^core.Table(render.Camera, .Read),
-	suns: ^core.Table(render.Sun, .Read),
-) {
-	// Always configure Sun, Sky, and View_Volume from GameHour (overriding any scene-default noon sun).
-	hour := f32(14.0)
-	if cache.has_fos && cache.fos.has_game_hour {
-		hour = math.mod(cache.fos.game_hour, 24.0)
-		if hour < 0 {hour += 24.0}
-	}
-
-	// Map GameHour (0..24) to physical sun elevation, color, illuminance, and twilight sky.
-	sun_pitch := f32(-0.75)
-	sun_yaw := f32(0.6)
-	sun_cfg := render.SUN_DEFAULT
-	sky_cfg := render.SKY_DEFAULT
-	view_vol := render.VIEW_VOLUME_DEFAULT
+compute_env_rig :: proc(cache: ^F4_Cache, log_wthr: bool) -> (sun_rot: mm.Quat, sun_cfg: render.Sun, sky_cfg: render.Sky, view_vol: render.View_Volume) {
+	sun_cfg = render.SUN_DEFAULT
+	sky_cfg = render.SKY_DEFAULT
+	view_vol = render.VIEW_VOLUME_DEFAULT
 	view_vol.display = .AgX
 	view_vol.exposure.mode = .Auto
 	view_vol.exposure.compensation = -0.35
@@ -998,8 +1183,35 @@ ensure_default_scene_rig :: proc(
 	view_vol.exposure.max_ev100 = 14.0
 	view_vol.exposure.adaptation = 2.5
 
+	if cache.in_interior {
+		// Interior XCLL lighting: disable outdoor sun disc & atmosphere; let ESM LIGH point lights + XCLL ambient lead
+		cl := cache.current_cell_light
+		amb := cl.has_lighting ? cl.ambient_color : [3]f32{0.18, 0.20, 0.22}
+		fog := cl.has_lighting ? cl.fog_color : [3]f32{0.06, 0.07, 0.08}
+		sun_cfg.color = cl.has_lighting && linalg.length2(cl.directional_color) > 0.01 ? cl.directional_color : [3]f32{0.85, 0.88, 0.92}
+		sun_cfg.illuminance = 180.0
+		sun_cfg.indirect = 0.65
+		sun_cfg.disc = false
+		sky_cfg.atmosphere = false
+		sky_cfg.use_background = true
+		sky_cfg.tint = amb
+		sky_cfg.background = {clamp(fog.x * 255.0, 4, 255), clamp(fog.y * 255.0, 4, 255), clamp(fog.z * 255.0, 4, 255)}
+		view_vol.sky_scale = 0.18
+		view_vol.exposure.compensation = 0.45
+		q := linalg.quaternion_angle_axis_f32(0.4, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(-1.1, {1, 0, 0})
+		sun_rot.x, sun_rot.y, sun_rot.z, sun_rot.w = q.x, q.y, q.z, q.w
+		return
+	}
+
+	hour := cache.game_hour_init ? cache.game_hour : f32(14.0)
+	if !cache.game_hour_init && cache.has_fos && cache.fos.has_game_hour {
+		hour = math.mod(cache.fos.game_hour, 24.0)
+		if hour < 0 {hour += 24.0}
+	}
+
+	sun_pitch := f32(-0.75)
+	sun_yaw := f32(0.6)
 	if hour >= 18.5 && hour <= 21.5 {
-		// Dusk / twilight (e.g. Save 5 at 20.32h: moody deep-blue twilight + warm pink-violet horizon)
 		t := clamp((hour - 18.5) / 3.0, 0.0, 1.0)
 		sun_pitch = math.lerp(f32(-0.08), f32(-0.015), t)
 		sun_yaw = -1.75
@@ -1012,14 +1224,12 @@ ensure_default_scene_rig :: proc(
 		sky_cfg.background = {12, 10, 22}
 		view_vol.sky_scale = math.lerp(f32(0.28), f32(0.12), t)
 		view_vol.tint = {0.76, 0.85, 1.12}
-		// Manual EV100 (~11.5) matches Fallout 4's deep moody dusk contrast while letting warm streetlamps pop
 		view_vol.exposure.mode = .Manual
 		view_vol.exposure.aperture = 8.0
 		view_vol.exposure.shutter = 1.0 / 45.0
 		view_vol.exposure.iso = 100.0
 		view_vol.exposure.compensation = 0.0
 	} else if hour > 21.5 || hour < 5.0 {
-		// Night (cool moonlight)
 		sun_pitch = -0.45
 		sun_yaw = 0.9
 		sun_cfg.color = {0.55, 0.68, 1.0}
@@ -1029,7 +1239,6 @@ ensure_default_scene_rig :: proc(
 		sky_cfg.tint = {0.16, 0.22, 0.38}
 		sky_cfg.background = {6, 9, 18}
 	} else if hour < 7.5 {
-		// Dawn
 		t := clamp((hour - 5.0) / 2.5, 0.0, 1.0)
 		sun_pitch = math.lerp(f32(-0.04), f32(-0.28), t)
 		sun_yaw = -1.4
@@ -1038,16 +1247,20 @@ ensure_default_scene_rig :: proc(
 		sky_cfg.atmosphere = true
 		sky_cfg.tint = {0.75, 0.68, 0.82}
 	} else {
-		// Daylight
-		sun_cfg.illuminance = 55000.0
+		// Smooth sun arc across daylight hours (7.5..18.5)
+		day_t := clamp((hour - 7.5) / 11.0, 0.0, 1.0)
+		sun_pitch = -0.28 - math.sin(day_t * math.PI) * 0.65
+		sun_yaw = math.lerp(f32(-1.4), f32(1.4), day_t)
+		sun_cfg.illuminance = math.lerp(f32(32000.0), f32(58000.0), math.sin(day_t * math.PI))
 	}
 
-	// Blend authentic ESM WTHR NAM0 sky & sun tint when savefile specifies an active Weather FormID
-	if cache.has_fos && cache.fos.weather_id != 0 {
-		if wrec, wok := port.esm_find_by_id(&cache.esm, cache.fos.weather_id); wok && wrec.kind == port.TAG_WTHR {
+	// Blend authentic ESM WTHR NAM0 sky & sun tint
+	w_id := cache.active_weather_id
+	if w_id == 0 && cache.has_fos {w_id = cache.fos.weather_id}
+	if w_id != 0 {
+		if wrec, wok := port.esm_find_by_id(&cache.esm, w_id); wok && wrec.kind == port.TAG_WTHR {
 			wscratch := make([dynamic]u8, 0, 2048, context.temp_allocator)
 			if wd, dok := port.esm_decode_wthr(&cache.esm, wrec, &wscratch); dok {
-				// Pick time-of-day slot: 0=Sunrise, 1=Day, 2=Sunset, 3=Night
 				tod := 1
 				if hour >= 5.0 && hour < 8.5 {tod = 0} else if hour >= 18.0 && hour <= 21.5 {tod = 2} else if hour > 21.5 || hour < 5.0 {tod = 3}
 				w_sun := wd.sun_color[tod]
@@ -1058,15 +1271,31 @@ ensure_default_scene_rig :: proc(
 				if linalg.length2(w_sky) > 0.02 {
 					sky_cfg.tint = linalg.lerp(sky_cfg.tint, w_sky, f32(0.45))
 				}
-				fmt.printfln("[f4] applied ESM WTHR 0x%08x (%s, tod=%d) sun=(%.2f,%.2f,%.2f) sky=(%.2f,%.2f,%.2f)",
-					wrec.form_id, wrec.edid, tod, w_sun.x, w_sun.y, w_sun.z, w_sky.x, w_sky.y, w_sky.z)
+				if cache.weather_is_rain {
+					sun_cfg.illuminance *= 0.45
+					view_vol.sky_scale *= 0.72
+				}
+				if log_wthr {
+					fmt.printfln("[f4] applied ESM WTHR 0x%08x (%s, tod=%d) sun=(%.2f,%.2f,%.2f) sky=(%.2f,%.2f,%.2f)",
+						wrec.form_id, wrec.edid, tod, w_sun.x, w_sun.y, w_sun.z, w_sky.x, w_sky.y, w_sky.z)
+				}
 			}
 		}
 	}
 
 	q := linalg.quaternion_angle_axis_f32(sun_yaw, {0, 1, 0}) * linalg.quaternion_angle_axis_f32(sun_pitch, {1, 0, 0})
-	sun_rot: mm.Quat
 	sun_rot.x, sun_rot.y, sun_rot.z, sun_rot.w = q.x, q.y, q.z, q.w
+	return
+}
+
+@(private="file")
+ensure_default_scene_rig :: proc(
+	cache: ^F4_Cache,
+	commands: core.Commands,
+	cameras: ^core.Table(render.Camera, .Read),
+	suns: ^core.Table(render.Sun, .Read),
+) {
+	sun_rot, sun_cfg, sky_cfg, view_vol := compute_env_rig(cache, true)
 
 	// Replace any previous rig entities (Sun, Sky, View_Volume) so reloading a save never duplicates them.
 	for re in cache.rig_ents {
@@ -1090,16 +1319,19 @@ ensure_default_scene_rig :: proc(
 	})
 	core.commands_add(commands, e_sun, sun_cfg)
 	append(&cache.rig_ents, e_sun)
+	cache.sun_ent = e_sun
 
 	e_sky := core.commands_create(commands)
 	core.commands_add(commands, e_sky, core.Transient{})
 	core.commands_add(commands, e_sky, sky_cfg)
 	append(&cache.rig_ents, e_sky)
+	cache.sky_ent = e_sky
 
 	e_vol := core.commands_create(commands)
 	core.commands_add(commands, e_vol, core.Transient{})
 	core.commands_add(commands, e_vol, view_vol)
 	append(&cache.rig_ents, e_vol)
+	cache.vol_ent = e_vol
 
 	// Create persistent UI_Screen entities once; reloading a save must never duplicate them.
 	if !cache.ui_screens_created {
@@ -1299,29 +1531,220 @@ spawn_player_visuals :: proc(
 	}
 }
 
+@(private="file")
+update_exterior_streaming :: proc(cache: ^F4_Cache, commands: core.Commands) {
+	if !cache.world_ready || cache.in_interior || cache.in_frontend || cache.pending_teleport {return}
+
+	pfo4 := mirai_to_fo4_pos(cache.player_world_pos, cache.origin_fo4)
+
+	// Floating-origin recenter when player walks > 512 m from current origin (prevents f32 precision drift)
+	if linalg.length(cache.player_world_pos.xz) > 512.0 {
+		cache.pending_teleport = true
+		cache.tp_cell_id = 0
+		cache.tp_world_id = cache.world_id
+		cache.tp_pos_fo4 = pfo4
+		cache.tp_yaw = cache.player_world_yaw
+		delete(cache.tp_label)
+		cache.tp_label = ""
+		fmt.printfln("[f4] floating-origin recenter at FO4 (%.0f, %.0f, %.0f)", pfo4.x, pfo4.y, pfo4.z)
+		return
+	}
+
+	ngx := i32(math.floor(pfo4.x / FO4_CELL_UNITS))
+	ngy := i32(math.floor(pfo4.y / FO4_CELL_UNITS))
+	if ngx == cache.center_gx && ngy == cache.center_gy {return}
+
+	radius := cache.stream_radius > 0 ? cache.stream_radius : 1
+	cache.center_gx = ngx
+	cache.center_gy = ngy
+
+	new_set := make(map[u32]bool, 32, context.temp_allocator)
+	if cache.persistent_cell_id != 0 {
+		new_set[cache.persistent_cell_id] = true
+	}
+	for c in cache.esm.cells {
+		if c.is_interior || c.world_id != cache.world_id {continue}
+		if abs(c.grid_x - ngx) <= radius && abs(c.grid_y - ngy) <= radius {
+			new_set[c.form_id] = true
+			if c.grid_x == ngx && c.grid_y == ngy {
+				cache.current_cell_id = c.form_id
+			}
+		}
+	}
+
+	// 1. Unload departed cells and release their entities & collider budget
+	unloaded := 0
+	to_remove := make([dynamic]u32, 0, 16, context.temp_allocator)
+	for cid, _ in cache.active_cell_set {
+		if cid not_in new_set {
+			append(&to_remove, cid)
+		}
+	}
+	for cid in to_remove {
+		if ents, ok := &cache.cell_ents[cid]; ok {
+			for e in ents {core.commands_destroy(commands, e)}
+			delete(ents^)
+			delete_key(&cache.cell_ents, cid)
+		}
+		if cc, cok := cache.cell_colliders[cid]; cok {
+			cache.colliders_built = max(cache.colliders_built - cc, 0)
+			delete_key(&cache.cell_colliders, cid)
+		}
+		delete_key(&cache.active_cell_set, cid)
+		delete_key(&cache.loaded_land_cells, cid)
+		unloaded += 1
+	}
+
+	// Prune pending queues for unloaded cells
+	for pi := len(cache.pending_refs) - 1; pi >= 0; pi -= 1 {
+		if cache.esm.refs[cache.pending_refs[pi]].cell_id not_in new_set {
+			unordered_remove(&cache.pending_refs, pi)
+		}
+	}
+	for pi := len(cache.pending_lands) - 1; pi >= 0; pi -= 1 {
+		if cache.esm.lands[cache.pending_lands[pi]].cell_id not_in new_set {
+			unordered_remove(&cache.pending_lands, pi)
+		}
+	}
+
+	// 2. Materialize & enqueue newly entered cells
+	entered := make(map[u32]bool, 16, context.temp_allocator)
+	loaded := 0
+	for cid, _ in new_set {
+		if cid not_in cache.active_cell_set {
+			cache.active_cell_set[cid] = true
+			entered[cid] = true
+			port.esm_materialize_cell(&cache.esm, cid)
+			loaded += 1
+		}
+	}
+	if loaded > 0 {
+		for land, li in cache.esm.lands {
+			if land.cell_id in entered && land.cell_id not_in cache.loaded_land_cells {
+				cache.loaded_land_cells[land.cell_id] = true
+				append(&cache.pending_lands, u32(li))
+			}
+		}
+		for r, ri in cache.esm.refs {
+			if r.cell_id not_in entered {continue}
+			if (r.flags & (port.RECORD_FLAG_DELETED | port.RECORD_FLAG_DISABLED)) != 0 {continue}
+			if cache.fos_disabled_refs[r.form_id] {continue}
+			if r.is_actor {
+				if len(cache.pending_actors) < NPC_MAX_ACTIVE * 2 {
+					append(&cache.pending_actors, u32(ri))
+				}
+				continue
+			}
+			base_rec, bok := port.esm_find_by_id(&cache.esm, r.base_id)
+			if !bok || (base_rec.model_path == "" && base_rec.kind != port.TAG_LIGH) {continue}
+			if base_rec.kind != port.TAG_LIGH {
+				low_mp := port.normalize_path(base_rec.model_path, context.temp_allocator)
+				if strings.contains(low_mp, "/markers/") || strings.contains(low_mp, "/effects/") || strings.contains(low_mp, "marker") {continue}
+			}
+			append(&cache.pending_refs, u32(ri))
+		}
+	}
+
+	clear(&cache.active_cells)
+	for cid, _ in cache.active_cell_set {append(&cache.active_cells, cid)}
+	fmt.printfln("[f4] streamed cell shift -> (%d, %d): unloaded=%d loaded=%d active=%d", ngx, ngy, unloaded, loaded, len(cache.active_cells))
+}
+
+@(private="file")
+update_dynamic_env :: proc(
+	cache: ^F4_Cache,
+	commands: core.Commands,
+	dt: f32,
+) {
+	if !cache.world_ready || cache.in_interior || cache.in_frontend {return}
+
+	// Cycle ESM WTHR weather every 180 seconds of active exploration
+	weather_changed := false
+	if len(cache.weather_ids) > 1 {
+		cache.weather_timer += dt
+		if cache.weather_timer >= 180.0 {
+			cache.weather_timer = 0
+			cache.weather_cycle_idx = (cache.weather_cycle_idx + 1) % i32(len(cache.weather_ids))
+			wid := cache.weather_ids[cache.weather_cycle_idx]
+			cache.active_weather_id = wid
+			cache.weather_is_rain = false
+			weather_changed = true
+			if wrec, wok := port.esm_find_by_id(&cache.esm, wid); wok {
+				low := strings.to_lower(wrec.edid, context.temp_allocator)
+				cache.weather_is_rain = strings.contains(low, "rain") || strings.contains(low, "radstorm")
+				fmt.printfln("[f4] dynamic weather -> %s (0x%08x, rain=%v)", wrec.edid, wid, cache.weather_is_rain)
+			}
+		}
+	}
+
+	cache.env_sync_accum += dt
+	if !weather_changed && cache.env_sync_accum < 2.0 {return}
+	cache.env_sync_accum = 0
+
+	sun_rot, sun_cfg, sky_cfg, view_vol := compute_env_rig(cache, false)
+	if cache.sun_ent != {} {
+		core.commands_add(commands, cache.sun_ent, core.Transform{
+			position = {0, 50, 0},
+			rotation = sun_rot,
+			scale    = {1, 1, 1},
+		})
+		core.commands_add(commands, cache.sun_ent, sun_cfg)
+	}
+	if cache.sky_ent != {} {
+		core.commands_add(commands, cache.sky_ent, sky_cfg)
+	}
+	if cache.vol_ent != {} {
+		core.commands_add(commands, cache.vol_ent, view_vol)
+	}
+}
+
 f4_world_tick :: proc(
 	cache: ^F4_Cache,
 	assets: ^host.Assets,
 	commands: core.Commands,
 	targets: ^core.Table(F4_Cell_Target, .Read),
+	players: ^core.Table(F4_Player),
 	cameras: ^core.Table(render.Camera, .Read),
 	suns: ^core.Table(render.Sun, .Read),
+	hud: ^F4_HUD,
+	dt: f32,
 ) {
 	ensure_base_materials(cache, assets)
+
+	// Handle queued DOOR XTEL interior/exterior transition or floating-origin recenter
+	if cache.pending_teleport {
+		cache.pending_teleport = false
+		f4_clear_world_state(cache, commands, players)
+		cache.target_cell_override = cache.tp_cell_id
+		cache.target_pos_override = cache.tp_pos_fo4
+		cache.has_pos_override = true
+		if cache.tp_world_id != 0 {cache.world_id = cache.tp_world_id}
+		cache.fos.player_pos = cache.tp_pos_fo4
+		cache.fos.has_player_loc = true
+		cache.fos.player_rot.z = -cache.tp_yaw
+		if hud != nil && cache.tp_label != "" {
+			base.text_set(hud.location[:], cache.tp_label)
+		}
+		fmt.printfln("[f4] teleporting -> cell=0x%08x world=0x%08x pos=(%.1f,%.1f,%.1f) label='%s'",
+			cache.tp_cell_id, cache.tp_world_id, cache.tp_pos_fo4.x, cache.tp_pos_fo4.y, cache.tp_pos_fo4.z, cache.tp_label)
+	}
 
 	if !cache.world_ready {
 		cache.world_ready = true
 		select_initial_world(cache, targets)
 		ensure_default_scene_rig(cache, commands, cameras, suns)
 		fmt.printfln(
-			"[f4] world ready: %d active cells, %d pending lands, %d pending refs, origin=(%.0f, %.0f, %.0f)",
-			len(cache.active_cells), len(cache.pending_lands), len(cache.pending_refs),
+			"[f4] world ready: %d active cells (interior=%v), %d pending lands, %d pending refs, origin=(%.0f, %.0f, %.0f)",
+			len(cache.active_cells), cache.in_interior, len(cache.pending_lands), len(cache.pending_refs),
 			cache.origin_fo4.x, cache.origin_fo4.y, cache.origin_fo4.z,
 		)
 	}
 	if !cache.player_visual_built {
 		spawn_player_visuals(cache, assets, commands)
 	}
+
+	update_exterior_streaming(cache, commands)
+	update_dynamic_env(cache, commands, dt)
 
 	t0 := ctime.tick_now()
 	burst := cache.refs_spawned < BURST_REF_THRESHOLD
@@ -1355,7 +1778,7 @@ f4_world_tick :: proc(
 				shape   = .None,
 				shadows = false,
 			})
-			append(&cache.spawned_ents, e)
+			append(&cache.lod_ents, e)
 			cache.lods_built += 1
 		}
 		lods_this_tick += 1
@@ -1382,11 +1805,12 @@ f4_world_tick :: proc(
 		world_pos := fo4_to_mirai_pos(ref.pos, cache.origin_fo4)
 		dist_sq := linalg.length2(world_pos)
 
-		// Spawn ESM LIGH point lights near the player
+		// Spawn ESM LIGH point lights near the player (higher budget for interiors)
 		if base_rec.kind == port.TAG_LIGH {
 			unordered_remove(&cache.pending_refs, i)
 			i -= 1
-			if dist_sq <= LIGHT_SPAWN_DIST_SQ && cache.lights_spawned < MAX_POINT_LIGHTS && base_rec.light_radius > 0 {
+			light_cap := i32(cache.in_interior ? MAX_POINT_LIGHTS * 2 : MAX_POINT_LIGHTS)
+			if dist_sq <= LIGHT_SPAWN_DIST_SQ && cache.lights_spawned < light_cap && base_rec.light_radius > 0 {
 				e := core.commands_create(commands)
 				core.commands_add(commands, e, core.Transient{})
 				core.commands_add(commands, e, core.Transform{
@@ -1406,7 +1830,7 @@ f4_world_tick :: proc(
 					indirect   = 0.85,
 					scattering = 0.65,
 				})
-				append(&cache.spawned_ents, e)
+				track_cell_entity(cache, ref.cell_id, e)
 				cache.lights_spawned += 1
 				spawned_this_tick += 1
 			}
@@ -1438,12 +1862,21 @@ f4_world_tick :: proc(
 		})
 		norm := port.normalize_path(base_rec.model_path, context.temp_allocator)
 		if !strings.has_prefix(norm, "meshes/") {norm = fmt.tprintf("meshes/%s", norm)}
-		if wants_mesh_collider(norm) && cache.colliders_built < MAX_MESH_COLLIDERS {
+		is_interactable := base_rec.kind == port.TAG_DOOR || base_rec.kind == port.TAG_CONT || base_rec.kind == port.TAG_ACTI
+		if (is_interactable || wants_mesh_collider(norm)) && cache.colliders_built < MAX_MESH_COLLIDERS {
 			core.commands_add(commands, e, phys.collider_mesh())
 			cache.colliders_built += 1
+			cache.cell_colliders[ref.cell_id] = cache.cell_colliders[ref.cell_id] + 1
 		}
-		if base_rec.kind == port.TAG_DOOR || base_rec.kind == port.TAG_CONT || base_rec.kind == port.TAG_ACTI {
-			tag := F4_Ref_Tag{form_id = ref.form_id, base_id = ref.base_id}
+		if is_interactable {
+			tag := F4_Ref_Tag{
+				form_id      = ref.form_id,
+				base_id      = ref.base_id,
+				has_xtel     = ref.has_xtel,
+				xtel_door_id = ref.xtel_door_id,
+				xtel_pos     = ref.xtel_pos,
+				xtel_rot     = ref.xtel_rot,
+			}
 			lbl := base_rec.edid
 			if base_rec.full_id != 0 {
 				if s, sok := port.strings_lookup(&cache.strings, base_rec.full_id); sok && s != "" {lbl = s}
@@ -1456,7 +1889,7 @@ f4_world_tick :: proc(
 			}
 			core.commands_add(commands, e, tag)
 		}
-		append(&cache.spawned_ents, e)
+		track_cell_entity(cache, ref.cell_id, e)
 		cache.refs_spawned += 1
 		spawned_this_tick += 1
 	}

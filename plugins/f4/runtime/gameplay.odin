@@ -53,11 +53,15 @@ F4_NPC :: struct {
 
 @(component,shared)
 F4_Ref_Tag :: struct {
-	form_id:     u32,
-	base_id:     u32,
-	label:       [48]u8 `mirai:"text"`,
-	script_name: [48]u8 `mirai:"text"`,
-	activated:   bool,
+	form_id:      u32,
+	base_id:      u32,
+	label:        [48]u8 `mirai:"text"`,
+	script_name:  [48]u8 `mirai:"text"`,
+	activated:    bool,
+	has_xtel:     bool,
+	xtel_door_id: u32,
+	xtel_pos:     [3]f32,
+	xtel_rot:     [3]f32,
 }
 
 F4_Inventory_Item :: struct {
@@ -181,8 +185,9 @@ ensure_f4_audio_cues :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
 	}
 
 	ui_path, fire_path: string
-	cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/", "ok")
-	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/")}
+	cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/", "ui_menu_ok")
+	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/", "_ok", "cooking", "meat")}
+	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/", "", "cooking", "meat")}
 	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, ".wav")}
 
 	cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/", "_fire_2d", "tail", "dist")
@@ -343,6 +348,12 @@ f4_gameplay_tick :: proc(
 		return
 	}
 
+	// Advance live GameHour at authentic Fallout 4 timescale (20x real time = 20 game-seconds per real second)
+	if cache.game_hour_init {
+		cache.game_hour = math.mod(cache.game_hour + dt * (20.0 / 3600.0), 24.0)
+		if cache.game_hour < 0 {cache.game_hour += 24.0}
+	}
+
 	// Consume queued game actions
 	act: F4_Action_Queue
 	if actions != nil {
@@ -374,26 +385,39 @@ f4_gameplay_tick :: proc(
 			p.pitch = clamp(p.pitch + look.y * 0.0025, -1.35, 1.35)
 		}
 
-		// Movement via Character_Move
+		// Movement via Character_Move (with basic swimming buoyancy when below cell water plane)
 		mv := inp.vector(move_in, .Move)
 		fwd := [3]f32{-math.sin(p.yaw), 0, -math.cos(p.yaw)}
 		right := [3]f32{math.cos(p.yaw), 0, -math.sin(p.yaw)}
-		wish := linalg.normalize0(fwd * mv.y + right * mv.x) * PLAYER_WALK_SPEED
+		cur_pos := [3]f32{0, 0.05, 0}
+		if tr, tok := core.get(transforms, pe); tok {cur_pos = tr.position}
+		swimming := cache.has_water_level && cur_pos.y < cache.water_height_mirai - 0.75
+		cache.player_swimming = swimming
+		move_speed := swimming ? PLAYER_WALK_SPEED * 0.65 : PLAYER_WALK_SPEED
+		wish := linalg.normalize0(fwd * mv.y + right * mv.x) * move_speed
 		if p.pipboy_open {wish = {}}
 		cache.player_speed = linalg.length(wish)
 
 		if cm := core.edit(char_moves, pe); cm != nil {
 			cm.value.ground = {velocity = wish, force = 1800}
-			cm.value.air = {velocity = wish, force = 400}
+			cm.value.air = {velocity = wish, force = swimming ? 1200 : 400}
 			cm.value.yaw = p.yaw
 			cm.value.pace = p.vats_active ? 0.25 : 1.0
-			cm.value.launch = {}
+			cm.value.launch = swimming ? [3]f32{0, 2.2, 0} : [3]f32{}
+		}
+		if swimming {
+			if tr := core.edit(transforms, pe); tr != nil {
+				surface_y := cache.water_height_mirai - 1.15
+				if tr.position.y < surface_y {
+					tr.position.y = math.lerp(tr.position.y, surface_y, clamp(dt * 6.0, 0.0, 1.0))
+				}
+			}
 		}
 
-		// Hold player at exact saved floor until solid floor collider exists under feet (or player moves)
-		if cache.has_fos && cache.fos.has_player_loc && mv == {0, 0} {
+		// Hold player at exact saved/teleported floor until solid floor collider exists under feet (or player moves)
+		if ((cache.has_fos && cache.fos.has_player_loc) || cache.has_pos_override) && mv == {0, 0} && !swimming {
 			has_floor := false
-			if physics.ptr != nil && cache.refs_spawned >= 160 {
+			if physics.ptr != nil && (cache.refs_spawned >= 160 || len(cache.pending_refs) == 0) {
 				if _, hok := phys.raycast(physics, {0, 0.5, 0}, {0, -1, 0}, 2.2, ignore = pe); hok {
 					has_floor = true
 				}
@@ -453,17 +477,46 @@ f4_gameplay_tick :: proc(
 			if hit, hok := phys.raycast(physics, eye, dir, PLAYER_INTERACT_DIST, ignore = pe); hok {
 				if tag, tok := core.get(ref_tags, hit.entity); tok {
 					lbl := base.text_get(tag.label[:])
-					if lbl != "" {prompt = fmt.tprintf("[E] Activate %s", lbl)}
+					if lbl != "" {
+						if tag.has_xtel {
+							verb := cache.in_interior ? "Exit" : "Enter"
+							prompt = fmt.tprintf("[E] %s %s", verb, lbl)
+						} else {
+							prompt = fmt.tprintf("[E] Activate %s", lbl)
+						}
+					}
 				} else if npc, nok := core.get(npcs, hit.entity); nok && npc.alive {
 					prompt = fmt.tprintf("[E] Talk to %s", base.text_get(npc.name[:]))
 				}
 			}
 		}
 
-		// Interact action (E): run Papyrus VM script if bound, play audio cue
+		// Interact action (E): DOOR XTEL teleportation or Papyrus VM script activation
 		if act.interact && physics.ptr != nil {
 			if hit, hok := phys.raycast(physics, eye, dir, PLAYER_INTERACT_DIST, ignore = pe); hok {
 				if tag := core.edit(ref_tags, hit.entity); tag != nil {
+					if tag.has_xtel && tag.xtel_door_id != 0 {
+						if dest_cell, dest_world, dok := port.esm_find_ref_cell(&cache.esm, tag.xtel_door_id); dok {
+							cache.pending_teleport = true
+							cache.tp_cell_id = dest_cell
+							cache.tp_world_id = dest_world
+							cache.tp_pos_fo4 = tag.xtel_pos
+							cache.tp_yaw = -tag.xtel_rot.z
+							delete(cache.tp_label)
+							dest_lbl := base.text_get(tag.label[:])
+							if crec, crok := port.esm_find_by_id(&cache.esm, dest_cell); crok {
+								dest_lbl = resolve_record_name(cache, crec)
+							}
+							cache.tp_label = strings.clone(dest_lbl)
+							if hud != nil {
+								base.text_set(hud.notification[:], fmt.tprintf("Entering %s...", dest_lbl))
+							}
+							if m != nil && cache.sound_ui != {} {
+								mixer.voice_play(m, cache.sound_ui)
+							}
+							continue
+						}
+					}
 					tag.activated = !tag.activated
 					p.interacted_count += 1
 					sname := base.text_get(tag.script_name[:])

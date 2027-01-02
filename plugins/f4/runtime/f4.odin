@@ -48,9 +48,27 @@ F4_Cache :: struct {
 	hud_inv_built:       bool,
 	origin_fo4:          [3]f32,
 	world_id:            u32,
+	current_cell_id:     u32,
+	in_interior:         bool,
+	target_cell_override: u32,
+	target_pos_override: [3]f32,
+	has_pos_override:    bool,
+	pending_teleport:    bool,
+	tp_cell_id:          u32,
+	tp_world_id:         u32,
+	tp_pos_fo4:          [3]f32,
+	tp_yaw:              f32,
+	tp_label:            string,
 	center_gx:           i32,
 	center_gy:           i32,
+	stream_radius:       i32,
+	persistent_cell_id:  u32,
 	active_cells:        [dynamic]u32,
+	active_cell_set:     map[u32]bool,
+	loaded_land_cells:   map[u32]bool,
+	cell_ents:           map[u32][dynamic]core.Entity,
+	cell_colliders:      map[u32]i32,
+	lod_ents:            [dynamic]core.Entity,
 	pending_refs:        [dynamic]u32, // indices into esm.refs waiting to spawn
 	pending_actors:      [dynamic]u32, // indices into esm.refs (ACHR) waiting to spawn
 	pending_lands:       [dynamic]u32, // indices into esm.lands waiting to build
@@ -58,6 +76,21 @@ F4_Cache :: struct {
 	fos_disabled_refs:   map[u32]bool, // REFR FormIDs disabled/deleted in .fos ChangeForms
 	spawned_ents:        [dynamic]core.Entity,
 	rig_ents:            [dynamic]core.Entity,
+	sun_ent:             core.Entity,
+	sky_ent:             core.Entity,
+	vol_ent:             core.Entity,
+	game_hour:           f32,
+	game_hour_init:      bool,
+	env_sync_accum:      f32,
+	weather_timer:       f32,
+	active_weather_id:   u32,
+	weather_is_rain:     bool,
+	weather_cycle_idx:   i32,
+	weather_ids:         [dynamic]u32,
+	water_height_mirai:  f32,
+	has_water_level:     bool,
+	player_swimming:     bool,
+	current_cell_light:  port.Cell_Lighting,
 	player_visual_ents:  [dynamic]core.Entity,
 	weapon_ents:         [dynamic]core.Entity,
 	player_skins:        [dynamic]F4_Player_Skin_Entry,
@@ -93,6 +126,7 @@ F4_Cache :: struct {
 	fallback_mat:   base.Asset_Id,
 	terrain_mat:    base.Asset_Id,
 	npc_mat:        base.Asset_Id,
+	water_mat:      base.Asset_Id,
 	sound_ui:              mixer.Sound,
 	sound_fire:            mixer.Sound,
 	sound_intro:           mixer.Sound,
@@ -111,7 +145,15 @@ F4_Cache :: struct {
 }
 
 f4_cache_free :: proc(cache: ^F4_Cache) {
+	delete(cache.tp_label)
 	delete(cache.active_cells)
+	delete(cache.active_cell_set)
+	delete(cache.loaded_land_cells)
+	for _, ents in cache.cell_ents {delete(ents)}
+	delete(cache.cell_ents)
+	delete(cache.cell_colliders)
+	delete(cache.lod_ents)
+	delete(cache.weather_ids)
 	delete(cache.pending_refs)
 	delete(cache.pending_actors)
 	delete(cache.pending_lands)
@@ -190,8 +232,10 @@ f4_bootstrap :: proc(
 	commands: core.Commands,
 	statuses: ^core.Table(F4_Status),
 	targets: ^core.Table(F4_Cell_Target, .Read),
+	players: ^core.Table(F4_Player),
 	cameras: ^core.Table(render.Camera, .Read),
 	suns: ^core.Table(render.Sun, .Read),
+	hud: ^F4_HUD,
 	time: core.Time,
 ) {
 	if time.resimulating {return}
@@ -245,7 +289,7 @@ f4_bootstrap :: proc(
 	}
 
 	if !cache.missing && len(cache.esm.records) > 0 && assets != nil {
-		f4_world_tick(cache, assets, commands, targets, cameras, suns)
+		f4_world_tick(cache, assets, commands, targets, players, cameras, suns, hud, f32(time.dt))
 	}
 
 	for &status in core.writable(statuses) {

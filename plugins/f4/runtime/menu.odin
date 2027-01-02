@@ -233,40 +233,10 @@ preset_name :: proc(q: render.Graphics_Quality) -> string {
 
 @(private="file")
 reload_world_at_target :: proc(cache: ^F4_Cache, commands: core.Commands, players: ^core.Table(F4_Player)) {
-	// Despawn current streamed entities and reset streaming queues so world_tick reloads the new area.
-	for e in cache.spawned_ents {
-		core.commands_destroy(commands, e)
-	}
-	clear(&cache.spawned_ents)
-	for e in cache.rig_ents {
-		core.commands_destroy(commands, e)
-	}
-	clear(&cache.rig_ents)
-	clear(&cache.player_visual_ents)
-	clear(&cache.weapon_ents)
-	f4_player_skins_free(cache)
-	clear(&cache.active_cells)
-	clear(&cache.pending_refs)
-	clear(&cache.pending_actors)
-	clear(&cache.pending_lands)
-	for lr in cache.pending_lods {delete(lr.path)}
-	clear(&cache.pending_lods)
-	clear(&cache.fos_disabled_refs)
-	cache.world_ready = false
-	cache.player_visual_built = false
-	cache.refs_spawned = 0
-	cache.lands_built = 0
-	cache.lods_built = 0
-	cache.lights_spawned = 0
-	cache.npcs_spawned = 0
-	cache.colliders_built = 0
-	if players != nil {
-		pit := core.rows(players)
-		for pe, _ in core.each(&pit) {
-			core.commands_destroy(commands, pe)
-		}
-	}
-	cache.player_spawned = false
+	cache.target_cell_override = 0
+	cache.has_pos_override = false
+	cache.game_hour_init = false
+	f4_clear_world_state(cache, commands, players)
 }
 
 @(private="file")
@@ -764,18 +734,23 @@ f4_ui_controller :: proc(
 	// Populate Pip-Boy readouts
 	pname := cache.has_fos && cache.fos.player_name != "" ? cache.fos.player_name : "Sole Survivor"
 	plvl := cache.has_fos && cache.fos.player_level > 0 ? cache.fos.player_level : 1
-	ghour := cache.has_fos ? cache.fos.game_hour : f32(12.0)
+	ghour := cache.game_hour_init ? cache.game_hour : (cache.has_fos ? cache.fos.game_hour : f32(12.0))
 	hh := int(ghour) % 24
 	mm_min := int((ghour - f32(int(ghour))) * 60.0)
 	base.text_set(pipboy.player_name[:], fmt.tprintf("PIP-BOY 3000 MK IV  —  %s", strings.to_upper(pname, context.temp_allocator)))
-	base.text_set(pipboy.level_text[:], fmt.tprintf("LEVEL %d    |    COMMONWEALTH", plvl))
+	base.text_set(pipboy.level_text[:], fmt.tprintf("LEVEL %d    |    %s", plvl, cache.in_interior ? "INTERIOR" : "COMMONWEALTH"))
 	base.text_set(pipboy.loc_text[:], strings.to_upper(loc_name, context.temp_allocator))
 	base.text_set(pipboy.time_text[:], fmt.tprintf("%02d:%02d  (2287)", hh, mm_min))
 	base.text_set(pipboy.special_text[:], "S 5   P 5   E 4   C 6   I 6   A 5   L 4")
 	wpn_lbl := cache.equipped_weapon_name != "" ? strings.to_upper(cache.equipped_weapon_name, context.temp_allocator) : "UNARMED"
 	base.text_set(pipboy.gear_summary[:], fmt.tprintf("WEAPON: %s  |  %d EQUIPPED MESHES", wpn_lbl, len(cache.player_visual_ents) + len(cache.weapon_ents)))
-	base.text_set(pipboy.coords_text[:], fmt.tprintf("FO4 POS: (%.0f, %.0f, %.0f)", cache.origin_fo4.x, cache.origin_fo4.y, cache.origin_fo4.z))
-	base.text_set(pipboy.cell_text[:], fmt.tprintf("EXTERIOR CELL: (%d, %d)   ACTIVE CELLS: %d", cache.center_gx, cache.center_gy, len(cache.active_cells)))
+	pfo4 := mirai_to_fo4_pos(cache.player_world_pos, cache.origin_fo4)
+	base.text_set(pipboy.coords_text[:], fmt.tprintf("FO4 POS: (%.0f, %.0f, %.0f)", pfo4.x, pfo4.y, pfo4.z))
+	if cache.in_interior {
+		base.text_set(pipboy.cell_text[:], fmt.tprintf("INTERIOR CELL: 0x%08x", cache.current_cell_id))
+	} else {
+		base.text_set(pipboy.cell_text[:], fmt.tprintf("EXTERIOR CELL: (%d, %d)   ACTIVE CELLS: %d", cache.center_gx, cache.center_gy, len(cache.active_cells)))
+	}
 	if cache.has_fos && len(cache.fos.misc_stats) > 0 {
 		locs, kills, quests: i32
 		for ms in cache.fos.misc_stats {

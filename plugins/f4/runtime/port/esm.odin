@@ -50,6 +50,8 @@ TAG_LTMP :: FourCC{'L', 'T', 'M', 'P'}
 TAG_XMSP :: FourCC{'X', 'M', 'S', 'P'}
 TAG_XPRM :: FourCC{'X', 'P', 'R', 'M'}
 TAG_XTEL :: FourCC{'X', 'T', 'E', 'L'}
+TAG_DNAM :: FourCC{'D', 'N', 'A', 'M'}
+TAG_WATR :: FourCC{'W', 'A', 'T', 'R'}
 TAG_VHGT :: FourCC{'V', 'H', 'G', 'T'}
 TAG_VNML :: FourCC{'V', 'N', 'M', 'L'}
 TAG_VCLR :: FourCC{'V', 'C', 'L', 'R'}
@@ -123,6 +125,10 @@ Ref_Info :: struct {
 	enable_opposite:  bool,
 	material_swap_id: u32,
 	is_actor:         bool,
+	has_xtel:         bool,
+	xtel_door_id:     u32,
+	xtel_pos:         [3]f32,
+	xtel_rot:         [3]f32,
 }
 
 Land_Info :: struct {
@@ -154,6 +160,7 @@ Form_Store :: struct {
 	materialized_cells: map[u32]bool,
 	refs:               [dynamic]Ref_Info,
 	lands:              [dynamic]Land_Info,
+	world_water_height: map[u32]f32, // world_id -> default water Z (FO4 units)
 	kind_counts:        map[FourCC]u32,
 	// Owns copies of strings that came from compressed records.
 	owned_strings:      [dynamic]string,
@@ -357,6 +364,9 @@ parse_group_range :: proc(
 				ref_enable_parent := u32(0)
 				ref_enable_opposite := false
 				ref_mat_swap := u32(0)
+				ref_has_xtel := false
+				ref_xtel_door := u32(0)
+				ref_xtel_pos, ref_xtel_rot: [3]f32
 				has_data := false
 
 				for {
@@ -403,6 +413,17 @@ parse_group_range :: proc(
 						}
 					case TAG_XMSP:
 						if len(sdata) >= 4 {ref_mat_swap = get_u32le(sdata, 0)}
+					case TAG_XTEL:
+						if tag == TAG_REFR && len(sdata) >= 28 {
+							ref_xtel_door = get_u32le(sdata, 0)
+							ref_xtel_pos = {get_f32le(sdata, 4), get_f32le(sdata, 8), get_f32le(sdata, 12)}
+							ref_xtel_rot = {get_f32le(sdata, 16), get_f32le(sdata, 20), get_f32le(sdata, 24)}
+							ref_has_xtel = ref_xtel_door != 0
+						}
+					case TAG_DNAM:
+						if tag == TAG_WRLD && len(sdata) >= 8 {
+							store.world_water_height[form_id] = get_f32le(sdata, 4)
+						}
 					case TAG_DATA:
 						if (tag == TAG_REFR || tag == TAG_ACHR) && len(sdata) >= 24 {
 							ref_pos = {get_f32le(sdata, 0), get_f32le(sdata, 4), get_f32le(sdata, 8)}
@@ -449,6 +470,10 @@ parse_group_range :: proc(
 						enable_opposite  = ref_enable_opposite,
 						material_swap_id = ref_mat_swap,
 						is_actor         = tag == TAG_ACHR,
+						has_xtel         = ref_has_xtel,
+						xtel_door_id     = ref_xtel_door,
+						xtel_pos         = ref_xtel_pos,
+						xtel_rot         = ref_xtel_rot,
 					})
 					if cidx, cok := store.cell_by_id[cur_cell]; cok {
 						store.cells[cidx].ref_count += 1
@@ -526,6 +551,7 @@ esm_load_buffer :: proc(raw: []u8, allocator := context.allocator, lazy_cells :=
 	store.materialized_cells = make(map[u32]bool, 64, allocator)
 	store.refs = make([dynamic]Ref_Info, 0, ref_cap, allocator)
 	store.lands = make([dynamic]Land_Info, 0, 1024, allocator)
+	store.world_water_height = make(map[u32]f32, 64, allocator)
 	store.kind_counts = make(map[FourCC]u32, 128, allocator)
 	store.owned_strings = make([dynamic]string, 0, 65536, allocator)
 
@@ -550,6 +576,7 @@ esm_destroy :: proc(store: ^Form_Store) {
 	delete(store.materialized_cells)
 	delete(store.refs)
 	delete(store.lands)
+	delete(store.world_water_height)
 	delete(store.kind_counts)
 	for s in store.owned_strings {delete(s, alloc)}
 	delete(store.owned_strings)
@@ -567,6 +594,71 @@ esm_find_by_edid :: proc(store: ^Form_Store, edid: string) -> (Form_Record, bool
 	fid, ok := store.by_edid[low]
 	if !ok {return {}, false}
 	return esm_find_by_id(store, fid)
+}
+
+@(private="file")
+scan_grup_headers_for_form :: proc(raw: []u8, start, end: int, target_id: u32, depth: int) -> bool {
+	if depth > ESM_MAX_GRUP_DEPTH {return false}
+	pos := start
+	for pos + 24 <= end {
+		tag: FourCC
+		copy(tag[:], raw[pos:pos+4])
+		if tag == TAG_GRUP {
+			gsz := int(get_u32le(raw, pos + 4))
+			if gsz < 24 || pos + gsz > end {break}
+			if scan_grup_headers_for_form(raw, pos + 24, pos + gsz, target_id, depth + 1) {
+				return true
+			}
+			pos += gsz
+			continue
+		}
+		dsz := int(get_u32le(raw, pos + 4))
+		fid := get_u32le(raw, pos + 12)
+		if fid == target_id {return true}
+		next_pos := pos + 24 + dsz
+		if next_pos > end {break}
+		pos = next_pos
+	}
+	return false
+}
+
+// Resolves which CELL (and WRLD) owns a given REFR/ACHR FormID, even if that cell is still lazy/unmaterialized.
+esm_find_ref_cell :: proc(store: ^Form_Store, ref_id: u32) -> (cell_id: u32, world_id: u32, ok: bool) {
+	if ref_id == 0 {return 0, 0, false}
+	if rec, rok := esm_find_by_id(store, ref_id); rok && rec.parent_cell != 0 {
+		return rec.parent_cell, rec.parent_world, true
+	}
+	for cid, spans in store.cell_grups {
+		if store.materialized_cells[cid] {continue}
+		for sp in spans {
+			if scan_grup_headers_for_form(store.raw, sp.start, sp.end, ref_id, 0) {
+				return sp.cell_id, sp.world_id, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// Returns effective water height (in FO4 units) for a CELL (using XCLW or parent WRLD DNAM default).
+esm_get_cell_water_height :: proc(store: ^Form_Store, cell_id: u32, scratch: ^[dynamic]u8) -> (water_z: f32, has_water: bool) {
+	cidx, cok := store.cell_by_id[cell_id]
+	if !cok {return 0, false}
+	cell := store.cells[cidx]
+	if rec, rok := esm_find_by_id(store, cell_id); rok {
+		if cl, clok := esm_decode_cell_lighting(store, rec, scratch); clok && cl.has_water {
+			// Sentinel > 1e20 (e.g. 2147483648.0 / FLT_MAX) means "inherit world default / no custom water"
+			if abs(cl.water_height) < 1_000_000.0 {
+				return cl.water_height, true
+			}
+		}
+	}
+	if !cell.is_interior {
+		if wz, wok := store.world_water_height[cell.world_id]; wok && abs(wz) < 1_000_000.0 {
+			return wz, true
+		}
+		return 0.0, true
+	}
+	return 0, false
 }
 
 LAND_GRID_SIZE :: 33
