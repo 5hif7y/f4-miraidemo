@@ -65,6 +65,13 @@ F4_PipBoy_Action :: enum u8 {
 	UseItem3,
 	UseItem4,
 	UseItem5,
+	InvPrevPage,
+	InvNextPage,
+	InvFilterAll,
+	InvFilterWeap,
+	InvFilterArmo,
+	InvFilterAid,
+	InvFilterMisc,
 	TravelCorvega,
 	TravelSanctuary,
 	TravelVault111,
@@ -117,6 +124,7 @@ F4_PipBoy :: struct {
 	coords_text:  [64]u8  `mirai:"text"`,
 	cell_text:    [64]u8  `mirai:"text"`,
 	radio_status: [48]u8  `mirai:"text"`,
+	inv_summary:  [80]u8  `mirai:"text"`,
 	inv0:         [64]u8  `mirai:"text"`,
 	inv1:         [64]u8  `mirai:"text"`,
 	inv2:         [64]u8  `mirai:"text"`,
@@ -236,6 +244,7 @@ reload_world_at_target :: proc(cache: ^F4_Cache, commands: core.Commands, player
 	cache.target_cell_override = 0
 	cache.has_pos_override = false
 	cache.game_hour_init = false
+	cache.rpg.initialized = false
 	f4_clear_world_state(cache, commands, players)
 }
 
@@ -679,17 +688,32 @@ f4_ui_controller :: proc(
 		case .None:
 		case .Close:
 			pipboy.open = false
-		case .UseStimpak, .UseItem0, .UseItem1, .UseItem2, .UseItem3, .UseItem4, .UseItem5:
-			if players != nil {
-				pit := core.rows(players)
-				for pe, _ in core.each(&pit) {
-					if p := core.edit(players, pe); p != nil {
-						p.health = min(p.health + 35.0, p.max_health)
-						base.text_set(pipboy.status_msg[:], "APPLIED STIMPAK (+35 HP)")
-					}
-					break
+		case .UseStimpak:
+			msg := rpg_use_stimpak(cache)
+			base.text_set(pipboy.status_msg[:], msg)
+		case .UseItem0, .UseItem1, .UseItem2, .UseItem3, .UseItem4, .UseItem5:
+			slot := int(pact) - int(F4_PipBoy_Action.UseItem0)
+			if slot >= 0 && slot < 6 {
+				idx := int(cache.rpg.visible_indices[slot])
+				if idx >= 0 {
+					msg := rpg_use_or_equip_item(cache, idx)
+					base.text_set(pipboy.status_msg[:], msg)
 				}
 			}
+		case .InvPrevPage:
+			cache.rpg.inv_page = max(cache.rpg.inv_page - 1, 0)
+		case .InvNextPage:
+			cache.rpg.inv_page += 1
+		case .InvFilterAll:
+			cache.rpg.inv_filter = 0; cache.rpg.inv_page = 0
+		case .InvFilterWeap:
+			cache.rpg.inv_filter = 1; cache.rpg.inv_page = 0
+		case .InvFilterArmo:
+			cache.rpg.inv_filter = 2; cache.rpg.inv_page = 0
+		case .InvFilterAid:
+			cache.rpg.inv_filter = 3; cache.rpg.inv_page = 0
+		case .InvFilterMisc:
+			cache.rpg.inv_filter = 4; cache.rpg.inv_page = 0
 		case .TravelCorvega:
 			fast_travel_to(cache, commands, players, "Corvega Assembly Plant", {-33534.6, 33284.5, 4769.1}, -9, 8, hud)
 			pipboy.open = false
@@ -731,19 +755,23 @@ f4_ui_controller :: proc(
 		hud.pipboy_open = pipboy.open
 	}
 
-	// Populate Pip-Boy readouts
+	// Populate Pip-Boy readouts from live ActorValueStorage & BGSInventoryList
 	pname := cache.has_fos && cache.fos.player_name != "" ? cache.fos.player_name : "Sole Survivor"
-	plvl := cache.has_fos && cache.fos.player_level > 0 ? cache.fos.player_level : 1
+	plvl := cache.rpg.initialized ? cache.rpg.level : (cache.has_fos && cache.fos.player_level > 0 ? i32(cache.fos.player_level) : 1)
 	ghour := cache.game_hour_init ? cache.game_hour : (cache.has_fos ? cache.fos.game_hour : f32(12.0))
 	hh := int(ghour) % 24
 	mm_min := int((ghour - f32(int(ghour))) * 60.0)
 	base.text_set(pipboy.player_name[:], fmt.tprintf("PIP-BOY 3000 MK IV  —  %s", strings.to_upper(pname, context.temp_allocator)))
-	base.text_set(pipboy.level_text[:], fmt.tprintf("LEVEL %d    |    %s", plvl, cache.in_interior ? "INTERIOR" : "COMMONWEALTH"))
+	base.text_set(pipboy.level_text[:], fmt.tprintf("LV %d (XP %.0f/%.0f)  |  DR %.0f  |  RADS %.0f  |  CAPS %d",
+		plvl, cache.rpg.xp, cache.rpg.xp_next, rpg_av_max(&cache.rpg, .DamageResist), rpg_av_max(&cache.rpg, .Rads), cache.rpg.caps))
 	base.text_set(pipboy.loc_text[:], strings.to_upper(loc_name, context.temp_allocator))
 	base.text_set(pipboy.time_text[:], fmt.tprintf("%02d:%02d  (2287)", hh, mm_min))
-	base.text_set(pipboy.special_text[:], "S 5   P 5   E 4   C 6   I 6   A 5   L 4")
+	base.text_set(pipboy.special_text[:], fmt.tprintf("S %.0f   P %.0f   E %.0f   C %.0f   I %.0f   A %.0f   L %.0f",
+		rpg_av_max(&cache.rpg, .Strength), rpg_av_max(&cache.rpg, .Perception), rpg_av_max(&cache.rpg, .Endurance),
+		rpg_av_max(&cache.rpg, .Charisma), rpg_av_max(&cache.rpg, .Intelligence), rpg_av_max(&cache.rpg, .Agility), rpg_av_max(&cache.rpg, .Luck)))
 	wpn_lbl := cache.equipped_weapon_name != "" ? strings.to_upper(cache.equipped_weapon_name, context.temp_allocator) : "UNARMED"
-	base.text_set(pipboy.gear_summary[:], fmt.tprintf("WEAPON: %s  |  %d EQUIPPED MESHES", wpn_lbl, len(cache.player_visual_ents) + len(cache.weapon_ents)))
+	base.text_set(pipboy.gear_summary[:], fmt.tprintf("WEAPON: %s  |  WT %.1f/%.0f  |  FX %d",
+		wpn_lbl, cache.rpg.total_weight, rpg_av_max(&cache.rpg, .CarryWeight), len(cache.rpg.effects)))
 	pfo4 := mirai_to_fo4_pos(cache.player_world_pos, cache.origin_fo4)
 	base.text_set(pipboy.coords_text[:], fmt.tprintf("FO4 POS: (%.0f, %.0f, %.0f)", pfo4.x, pfo4.y, pfo4.z))
 	if cache.in_interior {
@@ -777,17 +805,39 @@ f4_ui_controller :: proc(
 				base.text_set(pipboy.hp_text[:], fmt.tprintf("HP %.0f/%.0f", p.health, p.max_health))
 				base.text_set(pipboy.ap_text[:], fmt.tprintf("AP %.0f/%.0f", p.ap, p.max_ap))
 				base.text_set(pipboy.stats_text[:], fmt.tprintf("SHOTS: %d   HITS: %d   INTERACTED: %d   AMMO: %d", p.shots_fired, p.hits, p.interacted_count, p.ammo))
-				if inventories != nil {
-					if inv, iok := core.get(inventories, pe); iok {
-						inv_slots := [6]^[64]u8{&pipboy.inv0, &pipboy.inv1, &pipboy.inv2, &pipboy.inv3, &pipboy.inv4, &pipboy.inv5}
-						cnt := min(int(inv.count), len(inv_slots))
-						pipboy.inv_count = i32(cnt)
-						for i in 0 ..< cnt {
-							it := inv.items[i]
-							base.text_set(inv_slots[i][:], fmt.tprintf("[%s]  %s  (x%d)", base.text_get(it.kind[:]), base.text_get(it.name[:]), it.count))
-						}
+				// Populate paginated, filterable dynamic BGSInventoryList into Pip-Boy INV
+				filtered := make([dynamic]i32, 0, len(cache.rpg.items), context.temp_allocator)
+				for it, idx in cache.rpg.items {
+					ok_f := false
+					switch cache.rpg.inv_filter {
+					case 0: ok_f = true
+					case 1: ok_f = it.kind == port.TAG_WEAP
+					case 2: ok_f = it.kind == port.TAG_ARMO
+					case 3: ok_f = it.kind == port.TAG_ALCH
+					case 4: ok_f = it.kind == port.TAG_MISC || it.kind == port.TAG_AMMO
 					}
+					if ok_f {append(&filtered, i32(idx))}
 				}
+				max_page := max((i32(len(filtered)) - 1) / 6, 0)
+				cache.rpg.inv_page = clamp(cache.rpg.inv_page, 0, max_page)
+				start_i := int(cache.rpg.inv_page) * 6
+				inv_slots := [6]^[64]u8{&pipboy.inv0, &pipboy.inv1, &pipboy.inv2, &pipboy.inv3, &pipboy.inv4, &pipboy.inv5}
+				for s in 0 ..< 6 {cache.rpg.visible_indices[s] = -1}
+				shown := 0
+				for s in 0 ..< 6 {
+					fi := start_i + s
+					if fi >= len(filtered) {break}
+					idx := filtered[fi]
+					it := cache.rpg.items[idx]
+					cache.rpg.visible_indices[s] = idx
+					eq_mark := it.equipped ? "*" : " "
+					kstr := string(it.kind[:])
+					base.text_set(inv_slots[s][:], fmt.tprintf("%s[%s] %s (x%d)  WT %.1f", eq_mark, kstr, it.name, it.count, it.weight))
+					shown += 1
+				}
+				pipboy.inv_count = i32(shown)
+				base.text_set(pipboy.inv_summary[:], fmt.tprintf("ITEMS: %d  |  WT %.1f/%.0f  |  CAPS: %d  |  PAGE %d/%d",
+					len(filtered), cache.rpg.total_weight, rpg_av_max(&cache.rpg, .CarryWeight), cache.rpg.caps, cache.rpg.inv_page + 1, max_page + 1))
 			}
 			break
 		}

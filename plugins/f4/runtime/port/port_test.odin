@@ -849,3 +849,69 @@ test_phase1_xtel_and_water_real :: proc(t: ^testing.T) {
 	fmt.printfln("PHASE 1 ESM OK: mat_cells=%d xtel_doors=%d resolved=%d interiors=%d | cw_water_z=%.1f cell0_water=(%v, %.1f)",
 		mat_count, xtel_found, xtel_resolved, xtel_interior, cw_wz, wok, wz)
 }
+
+@(test)
+test_phase2_rpg_decoders_real :: proc(t: ^testing.T) {
+	install := install_find()
+	if install == "" {return}
+	defer delete(install)
+
+	esm_path := fmt.tprintf("%s/Data/Fallout4.esm", install)
+	esm, eok := esm_load_file(esm_path, lazy_cells = true)
+	testing.expect(t, eok, "failed to load Fallout4.esm")
+	if !eok {return}
+	defer esm_destroy(&esm)
+
+	scratch := make([dynamic]u8, 0, 4096, context.temp_allocator)
+	weap_ok, armo_ok, alch_ok, mgef_ok, cont_ok, lvli_resolved, perk_ok := 0, 0, 0, 0, 0, 0, 0
+	seed := u32(12345)
+	resolved := make([dynamic]Container_Entry, 0, 32, context.temp_allocator)
+
+	for rec in esm.records {
+		switch rec.kind {
+		case TAG_WEAP:
+			if weap_ok < 5 {
+				if st, ok := esm_decode_item_stats(&esm, rec, &scratch); ok && st.damage > 0 {weap_ok += 1}
+			}
+		case TAG_ARMO:
+			if armo_ok < 5 {
+				if st, ok := esm_decode_item_stats(&esm, rec, &scratch); ok && st.armor_rating > 0 {armo_ok += 1}
+			}
+		case TAG_ALCH:
+			if alch_ok < 5 {
+				if effs, ok := esm_decode_alch_effects(&esm, rec, &scratch, context.temp_allocator); ok && len(effs) > 0 {
+					alch_ok += 1
+					if mrec, mok := esm_find_by_id(&esm, effs[0].mgef_id); mok {
+						if _, dok := esm_decode_mgef(&esm, mrec, &scratch); dok {mgef_ok += 1}
+					}
+				}
+			}
+		case TAG_CONT:
+			if cont_ok < 5 {
+				if ents, ok := esm_decode_container_items(&esm, rec, &scratch, context.temp_allocator); ok && len(ents) > 0 {
+					cont_ok += 1
+					for ent in ents {
+						if erec, eok2 := esm_find_by_id(&esm, ent.item_id); eok2 && erec.kind == TAG_LVLI {
+							clear(&resolved)
+							esm_resolve_lvli(&esm, ent.item_id, 7, &seed, &resolved)
+							lvli_resolved += len(resolved)
+						}
+					}
+				}
+			}
+		case TAG_PERK:
+			if perk_ok < 5 {
+				if pi, ok := esm_decode_perk(&esm, rec, &scratch); ok && pi.has_float {perk_ok += 1}
+			}
+		}
+		if weap_ok >= 5 && armo_ok >= 5 && alch_ok >= 5 && cont_ok >= 5 && perk_ok >= 5 && lvli_resolved >= 1 {break}
+	}
+
+	testing.expect(t, weap_ok >= 1, "expected WEAP stats decoded")
+	testing.expect(t, armo_ok >= 1, "expected ARMO stats decoded")
+	testing.expect(t, alch_ok >= 1 && mgef_ok >= 1, "expected ALCH + MGEF decoded")
+	testing.expect(t, cont_ok >= 1 && lvli_resolved >= 1, "expected CONT + LVLI resolved")
+	testing.expect(t, perk_ok >= 1, "expected PERK EPFD decoded")
+	fmt.printfln("PHASE 2 RPG DECODERS OK: weap=%d armo=%d alch=%d mgef=%d cont=%d lvli_items=%d perk=%d",
+		weap_ok, armo_ok, alch_ok, mgef_ok, cont_ok, lvli_resolved, perk_ok)
+}

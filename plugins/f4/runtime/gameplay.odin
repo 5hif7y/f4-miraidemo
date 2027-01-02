@@ -62,6 +62,8 @@ F4_Ref_Tag :: struct {
 	xtel_door_id: u32,
 	xtel_pos:     [3]f32,
 	xtel_rot:     [3]f32,
+	is_container: bool,
+	is_pickup:    bool,
 }
 
 F4_Inventory_Item :: struct {
@@ -353,6 +355,7 @@ f4_gameplay_tick :: proc(
 		cache.game_hour = math.mod(cache.game_hour + dt * (20.0 / 3600.0), 24.0)
 		if cache.game_hour < 0 {cache.game_hour += 24.0}
 	}
+	rpg_tick_effects(&cache.rpg, dt)
 
 	// Consume queued game actions
 	act: F4_Action_Queue
@@ -368,14 +371,29 @@ f4_gameplay_tick :: proc(
 		if p == nil {continue}
 
 		if act.pipboy {p.pipboy_open = !p.pipboy_open}
+		if cache.rpg.initialized {
+			p.max_health = rpg_av_max(&cache.rpg, .Health)
+			p.health = rpg_av_current(&cache.rpg, .Health)
+			p.max_ap = rpg_av_max(&cache.rpg, .ActionPoints)
+		}
 		if act.vats {
 			if p.ap >= 15 || p.vats_active {p.vats_active = !p.vats_active}
 		}
 		if p.vats_active {
-			p.ap = max(p.ap - 18.0 * dt, 0)
+			if cache.rpg.initialized {
+				cache.rpg.avs[.ActionPoints].damage = min(cache.rpg.avs[.ActionPoints].damage + 18.0 * dt, p.max_ap)
+				p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
+			} else {
+				p.ap = max(p.ap - 18.0 * dt, 0)
+			}
 			if p.ap <= 0 {p.vats_active = false}
 		} else {
-			p.ap = min(p.ap + 12.0 * dt, p.max_ap)
+			if cache.rpg.initialized {
+				cache.rpg.avs[.ActionPoints].damage = max(cache.rpg.avs[.ActionPoints].damage - 12.0 * dt, 0)
+				p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
+			} else {
+				p.ap = min(p.ap + 12.0 * dt, p.max_ap)
+			}
 		}
 
 		// Mouse / stick look
@@ -481,12 +499,20 @@ f4_gameplay_tick :: proc(
 						if tag.has_xtel {
 							verb := cache.in_interior ? "Exit" : "Enter"
 							prompt = fmt.tprintf("[E] %s %s", verb, lbl)
+						} else if tag.is_container {
+							prompt = fmt.tprintf("[E] Loot %s", lbl)
+						} else if tag.is_pickup {
+							prompt = fmt.tprintf("[E] Take %s", lbl)
 						} else {
 							prompt = fmt.tprintf("[E] Activate %s", lbl)
 						}
 					}
-				} else if npc, nok := core.get(npcs, hit.entity); nok && npc.alive {
-					prompt = fmt.tprintf("[E] Talk to %s", base.text_get(npc.name[:]))
+				} else if npc, nok := core.get(npcs, hit.entity); nok {
+					if npc.alive {
+						prompt = fmt.tprintf("[E] Talk to %s", base.text_get(npc.name[:]))
+					} else {
+						prompt = fmt.tprintf("[E] Loot %s", base.text_get(npc.name[:]))
+					}
 				}
 			}
 		}
@@ -517,6 +543,22 @@ f4_gameplay_tick :: proc(
 							continue
 						}
 					}
+					if tag.is_pickup {
+						lbl := base.text_get(tag.label[:])
+						if rpg_add_item(cache, tag.base_id, 1) {
+							core.commands_destroy(commands, hit.entity)
+							if hud != nil {base.text_set(hud.notification[:], fmt.tprintf("Took %s", lbl))}
+							if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+							continue
+						}
+					}
+					if tag.is_container {
+						lbl := base.text_get(tag.label[:])
+						msg := rpg_loot_container(cache, tag.form_id, tag.base_id, lbl)
+						if hud != nil {base.text_set(hud.notification[:], msg)}
+						if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+						continue
+					}
 					tag.activated = !tag.activated
 					p.interacted_count += 1
 					sname := base.text_get(tag.script_name[:])
@@ -529,10 +571,15 @@ f4_gameplay_tick :: proc(
 					if m != nil && cache.sound_ui != {} {
 						mixer.voice_play(m, cache.sound_ui)
 					}
-				} else if npc, nok := core.get(npcs, hit.entity); nok && npc.alive {
+				} else if npc, nok := core.get(npcs, hit.entity); nok {
 					p.interacted_count += 1
-					if hud != nil {
-						base.text_set(hud.notification[:], fmt.tprintf("%s: Watch yourself out here.", base.text_get(npc.name[:])))
+					if npc.alive {
+						if hud != nil {
+							base.text_set(hud.notification[:], fmt.tprintf("%s: Watch yourself out here.", base.text_get(npc.name[:])))
+						}
+					} else {
+						msg := rpg_loot_container(cache, npc.form_id, npc.base_id, base.text_get(npc.name[:]))
+						if hud != nil {base.text_set(hud.notification[:], msg)}
 					}
 					if m != nil && cache.sound_ui != {} {
 						mixer.voice_play(m, cache.sound_ui)
@@ -541,13 +588,40 @@ f4_gameplay_tick :: proc(
 			}
 		}
 
-		// Reload action (R)
+		// Reload action (R) — pulls from real caliber ammo reserve in BGSInventoryList when available
 		if act.reload {
-			p.ammo = PLAYER_MAG_SIZE
-			if hud != nil {base.text_set(hud.notification[:], "Reloaded 10mm Pistol")}
+			need := PLAYER_MAG_SIZE - p.ammo
+			if need > 0 {
+				eq_ammo_id := u32(0)
+				for it in cache.rpg.items {
+					if it.equipped && it.kind == port.TAG_WEAP {
+						eq_ammo_id = it.ammo_id
+						break
+					}
+				}
+				if eq_ammo_id != 0 {
+					avail := cache.rpg.ammo_counts[eq_ammo_id]
+					take := min(need, avail)
+					if take > 0 {
+						p.ammo += take
+						for it, idx in cache.rpg.items {
+							if it.form_id == eq_ammo_id {
+								rpg_remove_item(cache, idx, take)
+								break
+							}
+						}
+						if hud != nil {base.text_set(hud.notification[:], fmt.tprintf("Reloaded (%d reserve)", cache.rpg.ammo_counts[eq_ammo_id]))}
+					} else if hud != nil {
+						base.text_set(hud.notification[:], "No reserve ammo for equipped weapon")
+					}
+				} else {
+					p.ammo = PLAYER_MAG_SIZE
+					if hud != nil {base.text_set(hud.notification[:], "Reloaded weapon")}
+				}
+			}
 		}
 
-		// Fire action (LMB): raycast combat + VATS bonus
+		// Fire action (LMB): raycast combat + real WEAP damage + Perk multiplier + XP on kill
 		if act.fire && !p.pipboy_open {
 			if p.ammo > 0 {
 				p.ammo -= 1
@@ -559,11 +633,27 @@ f4_gameplay_tick :: proc(
 				if physics.ptr != nil {
 					if hit, hok := phys.raycast(physics, eye, dir, PLAYER_FIRE_DIST, ignore = pe); hok {
 						if npc := core.edit(npcs, hit.entity); npc != nil && npc.alive {
-							dmg := p.vats_active ? f32(35.0) : f32(20.0)
+							base_dmg := f32(20.0)
+							for it in cache.rpg.items {
+								if it.equipped && it.kind == port.TAG_WEAP && it.damage > 0 {
+									base_dmg = it.damage
+									break
+								}
+							}
+							dmg := base_dmg * (p.vats_active ? f32(1.5) : f32(1.0)) * rpg_damage_multiplier(&cache.rpg)
 							npc.health = max(npc.health - dmg, 0)
 							p.hits += 1
-							if npc.health <= 0 {npc.alive = false}
-							if hud != nil {
+							if npc.health <= 0 {
+								npc.alive = false
+								leveled := rpg_add_xp(&cache.rpg, 35.0)
+								if hud != nil {
+									if leveled {
+										base.text_set(hud.notification[:], fmt.tprintf("LEVEL UP! Level %d (+35 XP)", cache.rpg.level))
+									} else {
+										base.text_set(hud.notification[:], fmt.tprintf("Defeated %s (+35 XP)", base.text_get(npc.name[:])))
+									}
+								}
+							} else if hud != nil {
 								base.text_set(hud.notification[:], fmt.tprintf("Hit %s (%.0f HP)", base.text_get(npc.name[:]), npc.health))
 							}
 						}

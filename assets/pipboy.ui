@@ -183,6 +183,21 @@
                       "flags": ["Wrap_Y"],
                       "children": [
                         {"name": "inv_hdr", "kind": "Text", "style": "pb_hdr", "text": "INVENTORY & EQUIPPED GEAR"},
+                        {"name": "inv_sub", "kind": "Text", "style": "pb_dim", "text": "{F4_PipBoy.inv_summary}"},
+                        {
+                          "name": "inv_filters",
+                          "kind": "Box",
+                          "style": "pb_tabs",
+                          "children": [
+                            {"name": "flt_all", "kind": "Button", "style": "pb_tab", "text": "ALL", "set": {"F4_PipBoy.action": "InvFilterAll"}},
+                            {"name": "flt_wpn", "kind": "Button", "style": "pb_tab", "text": "WEAP", "set": {"F4_PipBoy.action": "InvFilterWeap"}},
+                            {"name": "flt_arm", "kind": "Button", "style": "pb_tab", "text": "ARMO", "set": {"F4_PipBoy.action": "InvFilterArmo"}},
+                            {"name": "flt_aid", "kind": "Button", "style": "pb_tab", "text": "AID", "set": {"F4_PipBoy.action": "InvFilterAid"}},
+                            {"name": "flt_msc", "kind": "Button", "style": "pb_tab", "text": "MISC", "set": {"F4_PipBoy.action": "InvFilterMisc"}},
+                            {"name": "pg_prev", "kind": "Button", "style": "pb_tab", "text": "<", "set": {"F4_PipBoy.action": "InvPrevPage"}},
+                            {"name": "pg_next", "kind": "Button", "style": "pb_tab", "text": ">", "set": {"F4_PipBoy.action": "InvNextPage"}}
+                          ]
+                        },
                         {"name": "inv_0", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv0}", "bind_visible": "F4_PipBoy.inv_count >= 1", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "UseItem0"}},
                         {"name": "inv_1", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv1}", "bind_visible": "F4_PipBoy.inv_count >= 2", "set": {"F4_PipBoy.action": "UseItem1"}},
                         {"name": "inv_2", "kind": "Button", "style": "pb_btn", "text": "{F4_PipBoy.inv2}", "bind_visible": "F4_PipBoy.inv_count >= 3", "set": {"F4_PipBoy.action": "UseItem2"}},

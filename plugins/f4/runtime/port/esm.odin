@@ -28,6 +28,17 @@ TAG_DOOR :: FourCC{'D', 'O', 'O', 'R'}
 TAG_ACTI :: FourCC{'A', 'C', 'T', 'I'}
 TAG_MISC :: FourCC{'M', 'I', 'S', 'C'}
 TAG_ALCH :: FourCC{'A', 'L', 'C', 'H'}
+TAG_AMMO :: FourCC{'A', 'M', 'M', 'O'}
+TAG_LVLI :: FourCC{'L', 'V', 'L', 'I'}
+TAG_PERK :: FourCC{'P', 'E', 'R', 'K'}
+TAG_MGEF :: FourCC{'M', 'G', 'E', 'F'}
+TAG_CNTO :: FourCC{'C', 'N', 'T', 'O'}
+TAG_EFID :: FourCC{'E', 'F', 'I', 'D'}
+TAG_EFIT :: FourCC{'E', 'F', 'I', 'T'}
+TAG_ENIT :: FourCC{'E', 'N', 'I', 'T'}
+TAG_LVLO :: FourCC{'L', 'V', 'L', 'O'}
+TAG_LVLF :: FourCC{'L', 'V', 'L', 'F'}
+TAG_EPFD :: FourCC{'E', 'P', 'F', 'D'}
 TAG_KYWD :: FourCC{'K', 'Y', 'W', 'D'}
 TAG_LIGH :: FourCC{'L', 'I', 'G', 'H'}
 TAG_MSTT :: FourCC{'M', 'S', 'T', 'T'}
@@ -1207,4 +1218,253 @@ esm_decode_weap_default_omods :: proc(
 		return nil, false
 	}
 	return best[:], true
+}
+
+Item_Stats :: struct {
+	weight:       f32,
+	value:        u32,
+	damage:       f32,
+	armor_rating: f32,
+	ammo_id:      u32,
+}
+
+// Decodes weight, value, base damage, armor rating, and ammo FormID for WEAP/ARMO/ALCH/MISC/AMMO.
+esm_decode_item_stats :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (st: Item_Stats, ok: bool) {
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		switch rec.kind {
+		case TAG_WEAP:
+			if tag == TAG_DNAM && len(sdata) >= 54 {
+				st.ammo_id = get_u32le(sdata, 0)
+				st.weight = get_f32le(sdata, 44)
+				st.value = get_u32le(sdata, 48)
+				dmg16, _ := endian.get_u16(sdata[52:54], .Little)
+				st.damage = f32(dmg16)
+				ok = true
+			}
+		case TAG_ARMO:
+			if tag == TAG_DATA && len(sdata) >= 8 {
+				st.value = get_u32le(sdata, 0)
+				st.weight = get_f32le(sdata, 4)
+				ok = true
+			} else if (tag == TAG_FNAM || tag == TAG_DNAM) && len(sdata) >= 2 {
+				ar16, _ := endian.get_u16(sdata[0:2], .Little)
+				if ar16 > 0 {st.armor_rating = f32(ar16)}
+				ok = true
+			}
+		case TAG_ALCH:
+			if tag == TAG_DATA && len(sdata) >= 4 {
+				st.weight = get_f32le(sdata, 0)
+				ok = true
+			} else if tag == TAG_ENIT && len(sdata) >= 4 {
+				st.value = get_u32le(sdata, 0)
+				ok = true
+			}
+		case TAG_MISC, TAG_AMMO:
+			if tag == TAG_DATA && len(sdata) >= 8 {
+				st.value = get_u32le(sdata, 0)
+				st.weight = get_f32le(sdata, 4)
+				ok = true
+			}
+		}
+	}
+	if st.weight < 0 || st.weight > 1000.0 {st.weight = 0.5}
+	return st, ok
+}
+
+ALCH_Effect :: struct {
+	mgef_id:   u32,
+	magnitude: f32,
+	area:      u32,
+	duration:  u32,
+}
+
+// Decodes EFID + EFIT magic effect entries from an ALCH (consumable/chem/food) record.
+esm_decode_alch_effects :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (effects: []ALCH_Effect, ok: bool) {
+	if rec.kind != TAG_ALCH {return nil, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	out := make([dynamic]ALCH_Effect, 0, 4, allocator)
+	cur := subrecord_cursor(payload)
+	cur_mgef := u32(0)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_EFID && len(sdata) >= 4 {
+			cur_mgef = get_u32le(sdata, 0)
+		} else if tag == TAG_EFIT && len(sdata) >= 12 && cur_mgef != 0 {
+			append(&out, ALCH_Effect{
+				mgef_id   = cur_mgef,
+				magnitude = get_f32le(sdata, 0),
+				area      = get_u32le(sdata, 4),
+				duration  = get_u32le(sdata, 8),
+			})
+			cur_mgef = 0
+		}
+	}
+	return out[:], len(out) > 0
+}
+
+MGEF_Info :: struct {
+	flags:          u32,
+	is_detrimental: bool,
+	is_recover:     bool,
+	primary_av:     u32,
+}
+
+// Decodes MGEF DATA flags and primary ActorValue FormID.
+esm_decode_mgef :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (info: MGEF_Info, ok: bool) {
+	if rec.kind != TAG_MGEF {return {}, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_DATA && len(sdata) >= 64 {
+			info.flags = get_u32le(sdata, 0)
+			info.is_detrimental = (info.flags & 0x0000_0004) != 0
+			info.is_recover = (info.flags & 0x0000_0008) != 0
+			info.primary_av = get_u32le(sdata, 60)
+			return info, true
+		}
+	}
+	return {}, false
+}
+
+Container_Entry :: struct {
+	item_id: u32,
+	count:   i32,
+}
+
+// Decodes CNTO item entries from a CONT or NPC_ record.
+esm_decode_container_items :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (entries: []Container_Entry, ok: bool) {
+	if rec.kind != TAG_CONT && rec.kind != TAG_NPC {return nil, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	out := make([dynamic]Container_Entry, 0, 8, allocator)
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_CNTO && len(sdata) >= 8 {
+			iid := get_u32le(sdata, 0)
+			cnt := get_i32le(sdata, 4)
+			if iid != 0 && cnt > 0 {
+				append(&out, Container_Entry{item_id = iid, count = cnt})
+			}
+		}
+	}
+	return out[:], len(out) > 0
+}
+
+// Resolves a LVLI (Leveled Item) FormID recursively into concrete items for the given player level.
+esm_resolve_lvli :: proc(
+	store: ^Form_Store,
+	lvli_id: u32,
+	player_level: i32,
+	seed: ^u32,
+	out: ^[dynamic]Container_Entry,
+	depth := 0,
+) {
+	if depth > 8 || lvli_id == 0 {return}
+	rec, rok := esm_find_by_id(store, lvli_id)
+	if !rok || rec.kind != TAG_LVLI {return}
+
+	scratch := make([dynamic]u8, 0, 1024, context.temp_allocator)
+	payload, pok := esm_record_payload(store, rec, &scratch)
+	if !pok {return}
+
+	LVLO_Entry :: struct {
+		level:   i32,
+		form_id: u32,
+		count:   i32,
+	}
+	entries := make([dynamic]LVLO_Entry, 0, 16, context.temp_allocator)
+	lvlf: u8 = 0
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_LVLF && len(sdata) >= 1 {
+			lvlf = sdata[0]
+		} else if tag == TAG_LVLO && len(sdata) >= 12 {
+			lv16, _ := endian.get_u16(sdata[0:2], .Little)
+			fid := get_u32le(sdata, 4)
+			cnt16, _ := endian.get_u16(sdata[8:10], .Little)
+			if fid != 0 {
+				append(&entries, LVLO_Entry{
+					level   = i32(lv16),
+					form_id = fid,
+					count   = max(i32(cnt16), 1),
+				})
+			}
+		}
+	}
+	if len(entries) == 0 {return}
+
+	// Filter to entries <= player_level (fallback to lowest level if none qualify)
+	eligible := make([dynamic]LVLO_Entry, 0, len(entries), context.temp_allocator)
+	for e in entries {
+		if e.level <= max(player_level, 1) {append(&eligible, e)}
+	}
+	if len(eligible) == 0 {append(&eligible, entries[0])}
+
+	use_all := (lvlf & 0x04) != 0
+	if use_all {
+		for e in eligible {
+			if erec, eok := esm_find_by_id(store, e.form_id); eok && erec.kind == TAG_LVLI {
+				esm_resolve_lvli(store, e.form_id, player_level, seed, out, depth + 1)
+			} else {
+				append(out, Container_Entry{item_id = e.form_id, count = e.count})
+			}
+		}
+		return
+	}
+
+	// Pick one deterministic entry using LCG seed
+	seed^ = seed^ * 1664525 + 1013904223
+	pick := eligible[int(seed^ % u32(len(eligible)))]
+	if erec, eok := esm_find_by_id(store, pick.form_id); eok && erec.kind == TAG_LVLI {
+		esm_resolve_lvli(store, pick.form_id, player_level, seed, out, depth + 1)
+	} else {
+		append(out, Container_Entry{item_id = pick.form_id, count = pick.count})
+	}
+}
+
+PERK_Info :: struct {
+	form_id:     u32,
+	float_mod:   f32,
+	has_float:   bool,
+}
+
+// Decodes PERK float entry-point modifier (EPFD) when present.
+esm_decode_perk :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (info: PERK_Info, ok: bool) {
+	if rec.kind != TAG_PERK {return {}, false}
+	info.form_id = rec.form_id
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_EPFD && len(sdata) == 4 {
+			v := get_f32le(sdata, 0)
+			if v > 0 && v < 1000.0 {
+				info.float_mod = v
+				info.has_float = true
+				return info, true
+			}
+		}
+	}
+	return info, true
 }

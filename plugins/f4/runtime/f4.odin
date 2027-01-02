@@ -37,6 +37,7 @@ F4_Cache :: struct {
 	vm:            port.Pex_VM,
 	has_fos:       bool,
 	fos:           port.FOS_Save,
+	rpg:           F4_RPG_State,
 	// World streaming & GPU asset caches
 	world_ready:         bool,
 	in_frontend:         bool,
@@ -193,6 +194,7 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	for k, _ in cache.mesh_ids {delete(k)}
 	delete(cache.mesh_ids)
 	port.fos_destroy(&cache.fos)
+	rpg_destroy(&cache.rpg)
 	port.pex_vm_destroy(&cache.vm)
 	port.esm_destroy(&cache.esm)
 	port.strings_destroy(&cache.strings)

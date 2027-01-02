@@ -1397,6 +1397,13 @@ spawn_player_visuals :: proc(
 	if cache.player_visual_built || assets == nil {return}
 	cache.player_visual_built = true
 
+	// Clean up previous player visual & weapon meshes when rebuilding live on equip/unequip
+	for e in cache.player_visual_ents {core.commands_destroy(commands, e)}
+	clear(&cache.player_visual_ents)
+	for e in cache.weapon_ents {core.commands_destroy(commands, e)}
+	clear(&cache.weapon_ents)
+	f4_player_skins_free(cache)
+
 	female := cache.has_fos && cache.fos.player_female
 	paths := make([dynamic]string, 0, 12, context.temp_allocator)
 
@@ -1405,40 +1412,45 @@ spawn_player_visuals :: proc(
 	append(&paths, female ? "meshes/actors/character/characterassets/faceparts/femaleheadrear.nif" : "meshes/actors/character/characterassets/faceparts/maleheadrear.nif")
 	append(&paths, female ? "meshes/actors/character/characterassets/femalehands.nif" : "meshes/actors/character/characterassets/malehands.nif")
 
-	// Resolve equipped human ARMO -> ARMA models from Save ChangeForm
+	// Resolve equipped human ARMO -> ARMA models from live RPG inventory (or .fos ChangeForm fallback)
 	added_suit := false
-	if cache.has_fos && len(cache.fos.player_ref_ids) > 0 {
-		for fid in cache.fos.player_ref_ids {
-			rec, ok := port.esm_find_by_id(&cache.esm, fid)
-			if !ok || rec.kind != port.TAG_ARMO {continue}
-			low_ed := strings.to_lower(rec.edid, context.temp_allocator)
-			// Skip non-human / tiny / enemy armors
-			if strings.contains(low_ed, "supermutant") || strings.contains(low_ed, "powerarmor") ||
-				strings.contains(low_ed, "ring") || strings.contains(low_ed, "glasses") ||
-				strings.contains(low_ed, "raidermod") || strings.contains(low_ed, "pipboy") {
-				continue
+	armo_ids := make([dynamic]u32, 0, 16, context.temp_allocator)
+	if cache.rpg.initialized {
+		for it in cache.rpg.items {
+			if it.equipped && it.kind == port.TAG_ARMO {
+				append(&armo_ids, it.form_id)
 			}
-			// Pick the best human ARMA (prefer non-dog, non-heavy when multiple exist)
-			chosen_model := ""
-			for aid in rec.arma_ids {
-				if aid == 0 {continue}
-				arma, aok := port.esm_find_by_id(&cache.esm, aid)
-				if !aok || arma.kind != port.TAG_ARMA {continue}
-				mp := female && arma.female_model != "" ? arma.female_model : arma.model_path
-				if mp == "" {continue}
-				low_mp := strings.to_lower(mp, context.temp_allocator)
-				if strings.contains(low_mp, "dog.nif") || strings.contains(low_mp, "supermutant") {continue}
-				chosen_model = mp
-				// Prefer Lite leather pieces if multiple ARMAs are listed
-				if strings.contains(low_mp, "lite") {break}
+		}
+	} else if cache.has_fos && len(cache.fos.player_ref_ids) > 0 {
+		for fid in cache.fos.player_ref_ids {append(&armo_ids, fid)}
+	}
+	for fid in armo_ids {
+		rec, ok := port.esm_find_by_id(&cache.esm, fid)
+		if !ok || rec.kind != port.TAG_ARMO {continue}
+		low_ed := strings.to_lower(rec.edid, context.temp_allocator)
+		if strings.contains(low_ed, "supermutant") || strings.contains(low_ed, "powerarmor") ||
+			strings.contains(low_ed, "ring") || strings.contains(low_ed, "glasses") ||
+			strings.contains(low_ed, "raidermod") || strings.contains(low_ed, "pipboy") {
+			continue
+		}
+		chosen_model := ""
+		for aid in rec.arma_ids {
+			if aid == 0 {continue}
+			arma, aok := port.esm_find_by_id(&cache.esm, aid)
+			if !aok || arma.kind != port.TAG_ARMA {continue}
+			mp := female && arma.female_model != "" ? arma.female_model : arma.model_path
+			if mp == "" {continue}
+			low_mp := strings.to_lower(mp, context.temp_allocator)
+			if strings.contains(low_mp, "dog.nif") || strings.contains(low_mp, "supermutant") {continue}
+			chosen_model = mp
+			if strings.contains(low_mp, "lite") {break}
+		}
+		if chosen_model != "" {
+			if strings.contains(strings.to_lower(chosen_model, context.temp_allocator), "vault111") {
+				added_suit = true
 			}
-			if chosen_model != "" {
-				if strings.contains(strings.to_lower(chosen_model, context.temp_allocator), "vault111") {
-					added_suit = true
-				}
-				append(&paths, chosen_model)
-				if len(paths) >= 12 {break}
-			}
+			append(&paths, chosen_model)
+			if len(paths) >= 12 {break}
 		}
 	}
 	if !added_suit {
@@ -1732,6 +1744,9 @@ f4_world_tick :: proc(
 	if !cache.world_ready {
 		cache.world_ready = true
 		select_initial_world(cache, targets)
+		if !cache.rpg.initialized {
+			rpg_init_for_world(cache)
+		}
 		ensure_default_scene_rig(cache, commands, cameras, suns)
 		fmt.printfln(
 			"[f4] world ready: %d active cells (interior=%v), %d pending lands, %d pending refs, origin=(%.0f, %.0f, %.0f)",
@@ -1862,7 +1877,8 @@ f4_world_tick :: proc(
 		})
 		norm := port.normalize_path(base_rec.model_path, context.temp_allocator)
 		if !strings.has_prefix(norm, "meshes/") {norm = fmt.tprintf("meshes/%s", norm)}
-		is_interactable := base_rec.kind == port.TAG_DOOR || base_rec.kind == port.TAG_CONT || base_rec.kind == port.TAG_ACTI
+		is_pickup := base_rec.kind == port.TAG_WEAP || base_rec.kind == port.TAG_ARMO || base_rec.kind == port.TAG_ALCH || base_rec.kind == port.TAG_AMMO || base_rec.kind == port.TAG_MISC
+		is_interactable := base_rec.kind == port.TAG_DOOR || base_rec.kind == port.TAG_CONT || base_rec.kind == port.TAG_ACTI || is_pickup
 		if (is_interactable || wants_mesh_collider(norm)) && cache.colliders_built < MAX_MESH_COLLIDERS {
 			core.commands_add(commands, e, phys.collider_mesh())
 			cache.colliders_built += 1
@@ -1876,6 +1892,8 @@ f4_world_tick :: proc(
 				xtel_door_id = ref.xtel_door_id,
 				xtel_pos     = ref.xtel_pos,
 				xtel_rot     = ref.xtel_rot,
+				is_container = base_rec.kind == port.TAG_CONT,
+				is_pickup    = is_pickup,
 			}
 			lbl := base_rec.edid
 			if base_rec.full_id != 0 {
