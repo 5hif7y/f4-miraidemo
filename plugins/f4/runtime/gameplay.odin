@@ -162,25 +162,34 @@ ensure_f4_audio_cues :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
 	if m == nil || cache.sound_ready || len(cache.vfs.index) == 0 {return}
 	cache.sound_ready = true
 
-	// Prefer authentic UI and weapon SFX from mounted Fallout 4 BA2 archives (.wav/.xwm/.fuz).
-	load_first_matching :: proc(cache: ^F4_Cache, m: ^mixer.Mixer, needle: string) -> mixer.Sound {
+	// Prefer authentic UI and real gunshot weapon SFX from mounted Fallout 4 BA2 archives (.wav/.xwm/.fuz).
+	load_matching :: proc(cache: ^F4_Cache, m: ^mixer.Mixer, req1: string, req2 := "", avoid1 := "", avoid2 := "") -> (mixer.Sound, string) {
 		for path, _ in cache.vfs.index {
-			if !strings.contains(path, needle) {continue}
+			if !strings.contains(path, req1) {continue}
+			if req2 != "" && !strings.contains(path, req2) {continue}
+			if avoid1 != "" && strings.contains(path, avoid1) {continue}
+			if avoid2 != "" && strings.contains(path, avoid2) {continue}
 			if !strings.has_suffix(path, ".wav") && !strings.has_suffix(path, ".xwm") && !strings.has_suffix(path, ".fuz") {continue}
 			raw, rok := port.vfs_read(&cache.vfs, path, context.temp_allocator)
 			if !rok {continue}
 			pcm, ch, sr, dok := port.audio_decode_pcm(raw, context.temp_allocator)
 			if !dok || len(pcm) == 0 {continue}
 			snd, err := mixer.sound_create(m, pcm, ch, sr)
-			if err == .None {return snd}
+			if err == .None {return snd, path}
 		}
-		return {}
+		return {}, ""
 	}
 
-	cache.sound_ui = load_first_matching(cache, m, "sound/fx/ui/")
-	cache.sound_fire = load_first_matching(cache, m, "sound/fx/wpn/")
-	if cache.sound_ui == {} {cache.sound_ui = load_first_matching(cache, m, ".wav")}
+	ui_path, fire_path: string
+	cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/", "ok")
+	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/")}
+	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, ".wav")}
+
+	cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/", "_fire_2d", "tail", "dist")
+	if cache.sound_fire == {} {cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/", "fire", "tail", "dist")}
+	if cache.sound_fire == {} {cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/")}
 	if cache.sound_fire == {} {cache.sound_fire = cache.sound_ui}
+	fmt.printfln("[f4] SFX loaded: ui='%s' fire='%s'", ui_path, fire_path)
 }
 
 @(private="file")

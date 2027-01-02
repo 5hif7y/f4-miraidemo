@@ -42,8 +42,72 @@ f4_player_skins_free :: proc(cache: ^F4_Cache) {
 }
 
 @(private="package")
+f4_sync_equipped_weapon_anims :: proc(cache: ^F4_Cache) {
+	if cache == nil || len(cache.hkx_skel.bones) == 0 {return}
+	port.hkx_animation_destroy(&cache.anim_wpn_idle)
+	port.hkx_animation_destroy(&cache.anim_wpn_walk)
+	port.hkx_animation_destroy(&cache.anim_wpn_run)
+	cache.equipped_weapon_id = 0
+	cache.weapon_drawn = false
+	delete(cache.equipped_weapon_name)
+	cache.equipped_weapon_name = ""
+
+	load_clip :: proc(vfs: ^port.VFS, path: string) -> (a: port.HKX_Animation, ok: bool) {
+		if d, dok := port.vfs_read(vfs, path, context.temp_allocator); dok {
+			return port.hkx_parse_animation(d)
+		}
+		return {}, false
+	}
+
+	wpn_anim_dir := ""
+	wpn_edid := ""
+	if cache.has_fos && len(cache.fos.actor_state_ref_ids) > 0 {
+		for fid in cache.fos.actor_state_ref_ids {
+			if rec, ok := port.esm_find_by_id(&cache.esm, fid); ok && rec.kind == port.TAG_WEAP {
+				low := strings.to_lower(rec.edid, context.temp_allocator)
+				if strings.contains(low, "grenade") || strings.contains(low, "mine") || strings.contains(low, "molotov") {
+					continue
+				}
+				cache.equipped_weapon_id = fid
+				cache.weapon_drawn = true
+				wpn_edid = rec.edid
+				wname := rec.edid
+				if rec.full_id != 0 {
+					if s, sok := port.strings_lookup(&cache.strings, rec.full_id); sok && s != "" {wname = s}
+				}
+				cache.equipped_weapon_name = strings.clone(wname)
+				if strings.contains(low, "shotgun") || strings.contains(low, "rifle") || strings.contains(low, "musket") || strings.contains(low, "submachine") {
+					wpn_anim_dir = "meshes/actors/character/animations/weapon/gripriflestraight/player"
+				} else {
+					wpn_anim_dir = "meshes/actors/character/animations/weapon/pistol/player"
+				}
+				break
+			}
+		}
+	}
+	if wpn_anim_dir != "" {
+		if a, aok := load_clip(&cache.vfs, fmt.tprintf("%s/wpnidleready.hkx", wpn_anim_dir)); aok {
+			cache.anim_wpn_idle = a
+		}
+		if a, aok := load_clip(&cache.vfs, fmt.tprintf("%s/wpnwalkforwardready.hkx", wpn_anim_dir)); aok {
+			cache.anim_wpn_walk = a
+		}
+		if a, aok := load_clip(&cache.vfs, fmt.tprintf("%s/wpnrunforwardready.hkx", wpn_anim_dir)); aok {
+			cache.anim_wpn_run = a
+		}
+	}
+	fmt.printfln(
+		"[f4] weapon anims synced: equipped_weap=%s (0x%08x, drawn=%v, wpn_idle=%.2fs)",
+		wpn_edid != "" ? wpn_edid : "none", cache.equipped_weapon_id, cache.weapon_drawn, cache.anim_wpn_idle.duration,
+	)
+}
+
+@(private="package")
 f4_ensure_player_skeleton :: proc(cache: ^F4_Cache) -> bool {
-	if cache.skeleton_loaded {return len(cache.skeleton.bones) > 0}
+	if cache.skeleton_loaded {
+		f4_sync_equipped_weapon_anims(cache)
+		return len(cache.skeleton.bones) > 0
+	}
 	cache.skeleton_loaded = true
 	raw, rok := port.vfs_read(&cache.vfs, "meshes/actors/character/characterassets/skeleton.nif", context.temp_allocator)
 	if !rok {
@@ -102,54 +166,11 @@ f4_ensure_player_skeleton :: proc(cache: ^F4_Cache) -> bool {
 				cache.anim_run = a
 			}
 
-			// Detect active equipped weapon from .fos savefile (data-driven, never forced!)
-			cache.equipped_weapon_id = 0
-			cache.weapon_drawn = false
-			wpn_anim_dir := ""
-			wpn_edid := ""
-			if cache.has_fos && len(cache.fos.actor_state_ref_ids) > 0 {
-				for fid in cache.fos.actor_state_ref_ids {
-					if rec, ok := port.esm_find_by_id(&cache.esm, fid); ok && rec.kind == port.TAG_WEAP {
-						low := strings.to_lower(rec.edid, context.temp_allocator)
-						// Skip grenades/mines (throwable slot, not primary held weapon)
-						if strings.contains(low, "grenade") || strings.contains(low, "mine") || strings.contains(low, "molotov") {
-							continue
-						}
-						cache.equipped_weapon_id = fid
-						cache.weapon_drawn = true
-						wpn_edid = rec.edid
-						delete(cache.equipped_weapon_name)
-						wname := rec.edid
-						if rec.full_id != 0 {
-							if s, sok := port.strings_lookup(&cache.strings, rec.full_id); sok && s != "" {wname = s}
-						}
-						cache.equipped_weapon_name = strings.clone(wname)
-						// Select authentic Fallout 4 weapon grip animset matching weapon class
-						if strings.contains(low, "shotgun") || strings.contains(low, "rifle") || strings.contains(low, "musket") || strings.contains(low, "submachine") {
-							wpn_anim_dir = "meshes/actors/character/animations/weapon/gripriflestraight/player"
-						} else {
-							wpn_anim_dir = "meshes/actors/character/animations/weapon/pistol/player"
-						}
-						break
-					}
-				}
-			}
-			if wpn_anim_dir != "" {
-				if a, aok := load_clip(&cache.vfs, fmt.tprintf("%s/wpnidleready.hkx", wpn_anim_dir)); aok {
-					cache.anim_wpn_idle = a
-				}
-				if a, aok := load_clip(&cache.vfs, fmt.tprintf("%s/wpnwalkforwardready.hkx", wpn_anim_dir)); aok {
-					cache.anim_wpn_walk = a
-				}
-				if a, aok := load_clip(&cache.vfs, fmt.tprintf("%s/wpnrunforwardready.hkx", wpn_anim_dir)); aok {
-					cache.anim_wpn_run = a
-				}
-			}
 			fmt.printfln(
-				"[f4] loaded HKX animations: nif_bones=%d hkx_bones=%d matched=%d idle=%.2fs walk=%.2fs run=%.2fs | equipped_weap=%s (0x%08x, drawn=%v, wpn_idle=%.2fs)",
+				"[f4] loaded HKX animations: nif_bones=%d hkx_bones=%d matched=%d idle=%.2fs walk=%.2fs run=%.2fs",
 				len(sk.bones), len(hsk.bones), matched, cache.anim_idle.duration, cache.anim_walk.duration, cache.anim_run.duration,
-				wpn_edid != "" ? wpn_edid : "none", cache.equipped_weapon_id, cache.weapon_drawn, cache.anim_wpn_idle.duration,
 			)
+			f4_sync_equipped_weapon_anims(cache)
 		}
 	}
 	return true
