@@ -83,12 +83,24 @@
           ]
         },
         {
-          "name": "vats_badge",
+          "name": "stealth_badge",
           "kind": "Text",
-          "style": "f4_vats_badge",
-          "text": "V.A.T.S. ACTIVE — TARGET LOCK",
+          "style": "f4_label",
+          "text": "{F4_HUD.stealth_text}",
+          "float": {"to": "Safe", "anchor": "Top_Center", "pivot": "Top_Center", "offset": [0, 16]}
+        },
+        {
+          "name": "vats_panel",
+          "kind": "Box",
+          "direction": "column",
+          "align_x": "center",
+          "gap": 4,
           "bind_visible": "F4_HUD.vats_active",
-          "float": {"to": "Safe", "anchor": "Top_Center", "pivot": "Top_Center", "offset": [0, 22]}
+          "float": {"to": "Safe", "anchor": "Top_Center", "pivot": "Top_Center", "offset": [0, 44]},
+          "children": [
+            {"name": "vats_badge", "kind": "Text", "style": "f4_vats_badge", "text": "{F4_HUD.vats_text}"},
+            {"name": "crit_bar", "kind": "Progress", "style": "f4_bar", "bind_value": "F4_HUD.crit_pct"}
+          ]
         },
         {
           "name": "hp_panel",
@@ -128,7 +140,7 @@
           "gap": 4,
           "float": {"to": "Safe", "anchor": "Bottom_Right", "pivot": "Bottom_Right", "offset": [-28, -24]},
           "children": [
-            {"name": "ammo_text", "kind": "Text", "style": "f4_label", "text": "AMMO {F4_HUD.ammo}"},
+            {"name": "ammo_text", "kind": "Text", "style": "f4_label", "text": "{F4_HUD.ammo_text}"},
             {
               "kind": "Box",
               "direction": "row",

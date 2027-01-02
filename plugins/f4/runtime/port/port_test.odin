@@ -915,3 +915,89 @@ test_phase2_rpg_decoders_real :: proc(t: ^testing.T) {
 	fmt.printfln("PHASE 2 RPG DECODERS OK: weap=%d armo=%d alch=%d mgef=%d cont=%d lvli_items=%d perk=%d",
 		weap_ok, armo_ok, alch_ok, mgef_ok, cont_ok, lvli_resolved, perk_ok)
 }
+
+@(test)
+test_phase3_combat_npc_navmesh_real :: proc(t: ^testing.T) {
+	install := install_find("")
+	if install == "" {return}
+	defer delete(install)
+
+	esm_path := fmt.tprintf("%s/Data/Fallout4.esm", install)
+	esm, eok := esm_load_file(esm_path, lazy_cells = true)
+	testing.expect(t, eok, "failed to load Fallout4.esm")
+	if !eok {return}
+	defer esm_destroy(&esm)
+
+	scratch := make([dynamic]u8, 0, 8192, context.temp_allocator)
+	weap_ok, proj_ok, expl_ok, npc_ok, outfit_ok, fact_ok, sndr_ok := 0, 0, 0, 0, 0, 0, 0
+
+	for rec in esm.records {
+		switch rec.kind {
+		case TAG_WEAP:
+			if weap_ok < 5 {
+				if ws, ok := esm_decode_weapon_stats(&esm, rec, &scratch); ok && ws.damage > 0 && ws.ap_cost > 0 {
+					weap_ok += 1
+				}
+			}
+		case TAG_PROJ:
+			if proj_ok < 5 {
+				if pr, ok := esm_decode_proj(&esm, rec, &scratch); ok && pr.speed > 0 {proj_ok += 1}
+			}
+		case TAG_EXPL:
+			if expl_ok < 5 {
+				if ex, ok := esm_decode_expl(&esm, rec, &scratch); ok && ex.radius > 0 {expl_ok += 1}
+			}
+		case TAG_NPC:
+			if npc_ok < 5 {
+				if np, ok := esm_decode_npc_profile(&esm, rec, &scratch); ok && np.outfit_id != 0 {
+					npc_ok += 1
+					if armos, aok := esm_decode_outfit_armors(&esm, np.outfit_id, &scratch, context.temp_allocator); aok && len(armos) > 0 {
+						outfit_ok += 1
+					}
+				}
+			}
+		case TAG_FACT:
+			if fact_ok < 5 {
+				if rels, ok := esm_decode_faction_relations(&esm, rec.form_id, &scratch, context.temp_allocator); ok && len(rels) > 0 {
+					fact_ok += 1
+				}
+			}
+		case TAG_SNDR:
+			if sndr_ok < 5 {
+				if p, ok := esm_decode_sndr_path(&esm, rec.form_id, &scratch, context.temp_allocator); ok && p != "" {
+					sndr_ok += 1
+				}
+			}
+		}
+		if weap_ok >= 5 && proj_ok >= 5 && expl_ok >= 5 && npc_ok >= 5 && outfit_ok >= 3 && fact_ok >= 5 && sndr_ok >= 5 {break}
+	}
+
+	// Materialize a real Commonwealth cell and run A* pathfinding over its NAVM
+	navm_path_len := 0
+	for c in esm.cells {
+		if !c.is_interior && c.world_id == 0x0000_003c && abs(c.grid_x - (-18)) <= 1 && abs(c.grid_y - 22) <= 1 {
+			esm_materialize_cell(&esm, c.form_id)
+		}
+	}
+	for ni in esm.navms {
+		nrec := esm.records[ni.record_idx]
+		if nm, nok := esm_decode_navm(&esm, nrec, &scratch, context.temp_allocator); nok && len(nm.triangles) >= 16 {
+			s := navmesh_tri_centroid(&nm, 0)
+			g := navmesh_tri_centroid(&nm, i32(len(nm.triangles) - 1))
+			if path, pok := navmesh_find_path(&nm, s, g, 256, context.temp_allocator); pok && len(path) >= 1 {
+				navm_path_len = len(path)
+				break
+			}
+		}
+	}
+
+	testing.expect(t, weap_ok >= 1, "expected WEAP full stats decoded")
+	testing.expect(t, proj_ok >= 1, "expected PROJ decoded")
+	testing.expect(t, expl_ok >= 1, "expected EXPL decoded")
+	testing.expect(t, npc_ok >= 1 && outfit_ok >= 1, "expected NPC_ + OTFT decoded")
+	testing.expect(t, fact_ok >= 1, "expected FACT XNAM relations decoded")
+	testing.expect(t, sndr_ok >= 1, "expected SNDR audio path decoded")
+	testing.expect(t, navm_path_len >= 1, "expected real NAVM A* path found")
+	fmt.printfln("PHASE 3 DECODERS + NAVM A* OK: weap=%d proj=%d expl=%d npc=%d outfit=%d fact=%d sndr=%d navm_waypoints=%d",
+		weap_ok, proj_ok, expl_ok, npc_ok, outfit_ok, fact_ok, sndr_ok, navm_path_len)
+}

@@ -44,6 +44,7 @@ f4_player_skins_free :: proc(cache: ^F4_Cache) {
 @(private="package")
 f4_sync_equipped_weapon_anims_for_id :: proc(cache: ^F4_Cache, weapon_id: u32) {
 	if cache == nil || len(cache.hkx_skel.bones) == 0 {return}
+	if weapon_id != 0 && weapon_id == cache.equipped_weapon_id && len(cache.anim_wpn_idle.blocks) > 0 {return}
 	port.hkx_animation_destroy(&cache.anim_wpn_idle)
 	port.hkx_animation_destroy(&cache.anim_wpn_walk)
 	port.hkx_animation_destroy(&cache.anim_wpn_run)
@@ -180,6 +181,18 @@ f4_ensure_player_skeleton :: proc(cache: ^F4_Cache) -> bool {
 			}
 			if a, aok := load_clip(&cache.vfs, "meshes/actors/character/animations/mt/neutral/runforward.hkx"); aok {
 				cache.anim_run = a
+			}
+			if a, aok := load_clip(&cache.vfs, "meshes/actors/character/animations/mt/sneak/sneak_idle.hkx"); aok {
+				cache.anim_sneak_idle = a
+			}
+			if a, aok := load_clip(&cache.vfs, "meshes/actors/character/animations/mt/sneak/sneakwalkforward.hkx"); aok {
+				cache.anim_sneak_walk = a
+			}
+			if a, aok := load_clip(&cache.vfs, "meshes/actors/character/animations/mt/neutral/sprintforward.hkx"); aok {
+				cache.anim_sprint = a
+			}
+			if a, aok := load_clip(&cache.vfs, "meshes/actors/character/animations/mt/jump/jump.hkx"); aok {
+				cache.anim_jump = a
 			}
 
 			fmt.printfln(
@@ -357,7 +370,7 @@ load_player_skinned_mesh :: proc(
 
 // Converts a FO4 Z-up skinning transform (rot3, trans3) into Mirai Y-up 4x4 palette matrix:
 //   M_mirai = C * M_fo4 * C^-1
-@(private="file")
+@(private="package")
 fo4_skin_to_mirai_mat4 :: proc(r: matrix[3, 3]f32, t: [3]f32) -> matrix[4, 4]f32 {
 	tx := t.x * FO4_TO_METERS
 	ty := t.z * FO4_TO_METERS
@@ -370,7 +383,7 @@ fo4_skin_to_mirai_mat4 :: proc(r: matrix[3, 3]f32, t: [3]f32) -> matrix[4, 4]f32
 	}
 }
 
-@(private="file")
+@(private="package")
 nlerp_quat :: proc(a, b: quaternion128, t: f32) -> quaternion128 {
 	dot := a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w
 	bb := dot < 0 ? -b : b
@@ -385,7 +398,7 @@ nlerp_quat :: proc(a, b: quaternion128, t: f32) -> quaternion128 {
 }
 
 // Converts a FO4 Z-up 3x3 rotation matrix to a Mirai Y-up quaternion via P * R * P^T.
-@(private="file")
+@(private="package")
 fo4_rot3_to_mirai_quat :: proc(r: matrix[3, 3]f32) -> quaternion128 {
 	m := matrix[3, 3]f32{
 		 r[0, 0],  r[0, 2], -r[0, 1],
@@ -408,23 +421,56 @@ f4_player_animate :: proc(
 	time: core.Time,
 ) {
 	if app == nil || app.renderer == nil || cache == nil || assets == nil || posed == nil {return}
-	if !cache.third_person || len(cache.player_skins) == 0 || len(cache.skeleton.bones) == 0 {return}
-	if len(cache.hkx_skel.bones) == 0 || len(cache.anim_idle.blocks) == 0 {return}
-
 	paused := menu.ptr != nil && menu.ptr.open
 	dt := clamp(f32(time.dt), 0.0, 0.05)
 	if dt <= 0 {dt = 1.0 / 60.0}
 	if !paused {
 		cache.anim_time += dt
 		if cache.player_speed > 0.25 {
-			cache.walk_phase += dt
+			cache.walk_phase += dt * (cache.player_sprinting ? 1.45 : 1.0)
 		}
-		if cache.fire_anim > 0 {
-			cache.fire_anim = max(cache.fire_anim - dt, 0)
-		}
+		if cache.fire_anim > 0 {cache.fire_anim = max(cache.fire_anim - dt, 0)}
+		if cache.reload_anim > 0 {cache.reload_anim = max(cache.reload_anim - dt, 0)}
+		if cache.bash_anim > 0 {cache.bash_anim = max(cache.bash_anim - dt, 0)}
+		if cache.hit_react_anim > 0 {cache.hit_react_anim = max(cache.hit_react_anim - dt, 0)}
 	}
 
-	// Sample real Havok .hkx idle pose (weapon-ready if savefile has an equipped drawn weapon, else unarmed idle)
+	// 1st-person viewmodel weapon rig (sway, ADS aim, fire recoil, reload dip, melee bash)
+	if !cache.third_person {
+		if transforms != nil && len(cache.weapon_ents) > 0 {
+			cam_q := linalg.quaternion_angle_axis_f32(cache.player_world_yaw, {0, 1, 0}) *
+				linalg.quaternion_angle_axis_f32(cache.player_cam_pitch, {1, 0, 0})
+			sway_x := math.sin(cache.walk_phase * 7.5) * clamp(cache.player_speed / PLAYER_WALK_SPEED, 0, 1) * (cache.player_aiming ? 0.004 : 0.016)
+			sway_y := abs(math.cos(cache.walk_phase * 7.5)) * clamp(cache.player_speed / PLAYER_WALK_SPEED, 0, 1) * (cache.player_aiming ? 0.004 : 0.014)
+			recoil_z := cache.fire_anim * 0.26
+			recoil_p := cache.fire_anim * 0.55
+			reload_dip := math.sin(clamp(cache.reload_anim / 1.1, 0, 1) * math.PI) * 0.28
+			bash_fwd := math.sin(clamp(cache.bash_anim / 0.30, 0, 1) * math.PI) * 0.24
+			// Local offset in camera space (-Z is forward)
+			base_off := cache.player_aiming ? [3]f32{0.02, -0.14, -0.36} : [3]f32{0.20, -0.19, -0.44}
+			local_off := base_off + {sway_x, -sway_y - reload_dip, recoil_z - bash_fwd}
+			wpos := cache.player_cam_pos + linalg.quaternion128_mul_vector3(cam_q, local_off)
+			wpn_q := cam_q *
+				linalg.quaternion_angle_axis_f32(math.PI * 0.5, {0, 1, 0}) *
+				linalg.quaternion_angle_axis_f32(recoil_p - reload_dip * 1.4, {0, 0, 1})
+			wrot: mm.Quat
+			wrot.x, wrot.y, wrot.z, wrot.w = wpn_q.x, wpn_q.y, wpn_q.z, wpn_q.w
+			wscale := cache.weapon_drawn ? [3]f32{0.92, 0.92, 0.92} : [3]f32{0, 0, 0}
+			for we in cache.weapon_ents {
+				if wtr := core.edit(transforms, we); wtr != nil {
+					wtr.position = wpos
+					wtr.rotation = wrot
+					wtr.scale = wscale
+				}
+			}
+		}
+		return
+	}
+
+	if len(cache.player_skins) == 0 || len(cache.skeleton.bones) == 0 {return}
+	if len(cache.hkx_skel.bones) == 0 || len(cache.anim_idle.blocks) == 0 {return}
+
+	// Sample real Havok .hkx animation state machine (Idle / Walk / Run / Sprint / Sneak / Jump)
 	hnb := len(cache.hkx_skel.bones)
 	h_pos := make([][3]f32, hnb, context.temp_allocator)
 	h_rot := make([]quaternion128, hnb, context.temp_allocator)
@@ -432,23 +478,34 @@ f4_player_animate :: proc(
 
 	use_wpn := cache.weapon_drawn && len(cache.anim_wpn_idle.blocks) > 0
 	idle_clip := use_wpn ? &cache.anim_wpn_idle : &cache.anim_idle
+	if cache.player_crouching && len(cache.anim_sneak_idle.blocks) > 0 {
+		idle_clip = &cache.anim_sneak_idle
+	}
 	walk_clip := (use_wpn && len(cache.anim_wpn_walk.blocks) > 0) ? &cache.anim_wpn_walk : &cache.anim_walk
+	if cache.player_crouching && len(cache.anim_sneak_walk.blocks) > 0 {
+		walk_clip = &cache.anim_sneak_walk
+	}
 	run_clip := (use_wpn && len(cache.anim_wpn_run.blocks) > 0) ? &cache.anim_wpn_run : &cache.anim_run
+	if cache.player_sprinting && len(cache.anim_sprint.blocks) > 0 {
+		run_clip = &cache.anim_sprint
+	}
 
-	port.hkx_sample_animation(idle_clip, &cache.hkx_skel, cache.anim_time, h_pos, h_rot, h_scl)
-
-	// Blend with real walk/run .hkx when moving
-	speed_blend := clamp(cache.player_speed / PLAYER_WALK_SPEED, 0.0, 1.0)
-	if speed_blend > 0.02 && len(walk_clip.blocks) > 0 {
-		w_pos := make([][3]f32, hnb, context.temp_allocator)
-		w_rot := make([]quaternion128, hnb, context.temp_allocator)
-		w_scl := make([][3]f32, hnb, context.temp_allocator)
-		move_clip := (cache.player_speed > PLAYER_WALK_SPEED * 0.85 && len(run_clip.blocks) > 0) ? run_clip : walk_clip
-		port.hkx_sample_animation(move_clip, &cache.hkx_skel, cache.walk_phase, w_pos, w_rot, w_scl)
-		for i in 0 ..< hnb {
-			h_pos[i] = linalg.lerp(h_pos[i], w_pos[i], speed_blend)
-			h_rot[i] = nlerp_quat(h_rot[i], w_rot[i], speed_blend)
-			h_scl[i] = linalg.lerp(h_scl[i], w_scl[i], speed_blend)
+	if !cache.player_grounded && len(cache.anim_jump.blocks) > 0 {
+		port.hkx_sample_animation(&cache.anim_jump, &cache.hkx_skel, cache.anim_time, h_pos, h_rot, h_scl)
+	} else {
+		port.hkx_sample_animation(idle_clip, &cache.hkx_skel, cache.anim_time, h_pos, h_rot, h_scl)
+		speed_blend := clamp(cache.player_speed / PLAYER_WALK_SPEED, 0.0, 1.0)
+		if speed_blend > 0.02 && len(walk_clip.blocks) > 0 {
+			w_pos := make([][3]f32, hnb, context.temp_allocator)
+			w_rot := make([]quaternion128, hnb, context.temp_allocator)
+			w_scl := make([][3]f32, hnb, context.temp_allocator)
+			move_clip := ((cache.player_sprinting || cache.player_speed > PLAYER_WALK_SPEED * 0.85) && len(run_clip.blocks) > 0) ? run_clip : walk_clip
+			port.hkx_sample_animation(move_clip, &cache.hkx_skel, cache.walk_phase, w_pos, w_rot, w_scl)
+			for i in 0 ..< hnb {
+				h_pos[i] = linalg.lerp(h_pos[i], w_pos[i], speed_blend)
+				h_rot[i] = nlerp_quat(h_rot[i], w_rot[i], speed_blend)
+				h_scl[i] = linalg.lerp(h_scl[i], w_scl[i], speed_blend)
+			}
 		}
 	}
 

@@ -117,6 +117,23 @@ f4_clear_world_state :: proc(cache: ^F4_Cache, commands: core.Commands, players:
 	clear(&cache.player_visual_ents)
 	clear(&cache.weapon_ents)
 	f4_player_skins_free(cache)
+	f4_npc_skins_free(cache)
+	for _, ents in cache.npc_visuals {
+		for e in ents {core.commands_destroy(commands, e)}
+		delete(ents)
+	}
+	clear(&cache.npc_visuals)
+	for _, ents in cache.npc_weapons {
+		for e in ents {core.commands_destroy(commands, e)}
+		delete(ents)
+	}
+	clear(&cache.npc_weapons)
+	for pr in cache.projectiles {core.commands_destroy(commands, pr.entity)}
+	clear(&cache.projectiles)
+	for &nm in cache.active_navms {port.navmesh_destroy(&nm)}
+	clear(&cache.active_navms)
+	cache.navms_loaded_for = 0
+	cache.vats = {}
 	clear(&cache.active_cells)
 	clear(&cache.active_cell_set)
 	clear(&cache.loaded_land_cells)
@@ -476,7 +493,7 @@ resolve_material_swap :: proc(cache: ^F4_Cache, mswp_id: u32) -> []port.Material
 	return ents
 }
 
-@(private="file")
+@(private="package")
 get_or_load_nif_mesh :: proc(
 	cache: ^F4_Cache,
 	assets: ^host.Assets,

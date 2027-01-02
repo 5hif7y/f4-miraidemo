@@ -9,17 +9,20 @@ import mixer "mirai:audio"
 import "mirai:core"
 import inp "mirai:engine/input"
 import render "mirai:engine/render"
+import "mirai:host"
 import "mirai:std/base"
 import mm "mirai:std/math"
 import phys "plugins:physics/runtime"
 import port "project:plugins/f4/runtime/port"
 
 PLAYER_EYE_HEIGHT :: f32(1.65)
+PLAYER_CROUCH_EYE_HEIGHT :: f32(1.15)
 PLAYER_WALK_SPEED :: f32(5.2)
+PLAYER_SPRINT_SPEED :: f32(8.0)
 PLAYER_INTERACT_DIST :: f32(4.5)
 PLAYER_FIRE_DIST :: f32(80.0)
 PLAYER_MAG_SIZE :: i32(12)
-NPC_MAX_ACTIVE :: 12
+NPC_MAX_ACTIVE :: 8
 NPC_PATROL_SPEED :: f32(1.6)
 NPC_PATROL_RADIUS :: f32(3.5)
 
@@ -41,14 +44,31 @@ F4_Player :: struct {
 
 @(component,shared)
 F4_NPC :: struct {
-	form_id:      u32,
-	base_id:      u32,
-	health:       f32,
-	max_health:   f32,
-	patrol_angle: f32,
-	home_pos:     [3]f32,
-	alive:        bool,
-	name:         [48]u8 `mirai:"text"`,
+	form_id:       u32,
+	base_id:       u32,
+	health:        f32,
+	max_health:    f32,
+	level:         i32,
+	is_female:     bool,
+	is_hostile:    bool,
+	alert_level:   f32,
+	ai_state:      F4_NPC_AI_State,
+	patrol_angle:  f32,
+	home_pos:      [3]f32,
+	alive:         bool,
+	has_weapon:    bool,
+	weapon_id:     u32,
+	weapon_damage: f32,
+	weapon_range:  f32,
+	fire_cooldown: f32,
+	path_timer:    f32,
+	yaw:           f32,
+	speed:         f32,
+	anim_time:     f32,
+	waypoints:     [8][3]f32,
+	wp_count:      i32,
+	wp_idx:        i32,
+	name:          [48]u8 `mirai:"text"`,
 }
 
 @(component,shared)
@@ -84,11 +104,15 @@ F4_Inventory :: struct {
 F4_HUD :: struct {
 	health_pct:        f32,
 	ap_pct:            f32,
+	crit_pct:          f32,
 	ammo:              i32,
 	hide_hud:          bool,
 	pipboy_open:       bool,
 	vats_active:       bool,
 	npc_count:         i32,
+	ammo_text:         [32]u8  `mirai:"text"`,
+	stealth_text:      [32]u8  `mirai:"text"`,
+	vats_text:         [96]u8  `mirai:"text"`,
 	interact_prompt:   [64]u8  `mirai:"text"`,
 	notification:      [96]u8  `mirai:"text"`,
 	location:          [48]u8  `mirai:"text"`,
@@ -96,15 +120,25 @@ F4_HUD :: struct {
 	inventory_summary: [128]u8 `mirai:"text"`,
 }
 
-// Frame-to-fixed bridge for game actions (Fire, Reload, Interact, PipBoy, Vats).
+// Frame-to-fixed bridge for game actions (Fire, Reload, Interact, PipBoy, Vats, Combat).
 @(storage,life="transient",shared)
 F4_Action_Queue :: struct {
-	fire:          bool,
-	reload:        bool,
-	interact:      bool,
-	pipboy:        bool,
-	vats:          bool,
-	camera_toggle: bool,
+	fire:           bool,
+	fire_held:      bool,
+	aim_held:       bool,
+	sprint_held:    bool,
+	reload:         bool,
+	interact:       bool,
+	pipboy:         bool,
+	vats:           bool,
+	camera_toggle:  bool,
+	jump:           bool,
+	crouch:         bool,
+	bash:           bool,
+	grenade:        bool,
+	vats_next_part: bool,
+	vats_exec:      bool,
+	vats_crit:      bool,
 }
 
 @(private="file")
@@ -192,7 +226,8 @@ ensure_f4_audio_cues :: proc(cache: ^F4_Cache, m: ^mixer.Mixer) {
 	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, "sound/fx/ui/", "", "cooking", "meat")}
 	if cache.sound_ui == {} {cache.sound_ui, ui_path = load_matching(cache, m, ".wav")}
 
-	cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/", "_fire_2d", "tail", "dist")
+	cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/pistol", "_fire_2d", "tail", "lpm")
+	if cache.sound_fire == {} {cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/", "_fire_2d", "flamer", "lpm")}
 	if cache.sound_fire == {} {cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/", "fire", "tail", "dist")}
 	if cache.sound_fire == {} {cache.sound_fire, fire_path = load_matching(cache, m, "sound/fx/wpn/")}
 	if cache.sound_fire == {} {cache.sound_fire = cache.sound_ui}
@@ -249,55 +284,10 @@ spawn_player_if_needed :: proc(
 	core.commands_add(commands, e, populate_starter_inventory(cache))
 }
 
-@(private="file")
-spawn_pending_npcs :: proc(
-	cache: ^F4_Cache,
-	commands: core.Commands,
-) {
-	if !cache.world_ready || len(cache.pending_actors) == 0 || cache.npcs_spawned >= NPC_MAX_ACTIVE {return}
-	ri := pop(&cache.pending_actors)
-	ref := cache.esm.refs[ri]
-	pos := fo4_to_mirai_pos(ref.pos, cache.origin_fo4)
-	// Lift slightly above ground so character settles cleanly onto LAND mesh.
-	pos.y += 1.0
-
-	npc_name := "Settler"
-	if base_rec, ok := port.esm_find_by_id(&cache.esm, ref.base_id); ok {
-		npc_name = resolve_record_name(cache, base_rec)
-	}
-
-	e := core.commands_create(commands)
-	core.commands_add(commands, e, core.Transient{})
-	core.commands_add(commands, e, core.Transform{
-		position = pos,
-		rotation = transmute(mm.Quat)[4]f32{0, 0, 0, 1},
-		scale    = {0.4, 0.9, 0.4},
-	})
-	core.commands_add(commands, e, render.Mesh_Renderer{
-		shape    = .Capsule,
-		material = cache.npc_mat,
-		shadows  = true,
-	})
-	core.commands_add(commands, e, phys.character_default())
-	core.commands_add(commands, e, phys.collider_character(0.35, 1.8))
-	core.commands_add(commands, e, phys.Character_Move{})
-	npc := F4_NPC{
-		form_id    = ref.form_id,
-		base_id    = ref.base_id,
-		health     = 60,
-		max_health = 60,
-		home_pos   = pos,
-		alive      = true,
-	}
-	base.text_set(npc.name[:], npc_name)
-	core.commands_add(commands, e, npc)
-	append(&cache.spawned_ents, e)
-	cache.npcs_spawned += 1
-}
-
 @(step="fixed")
 f4_gameplay_tick :: proc(
 	cache: ^F4_Cache,
+	assets: ^host.Assets,
 	commands: core.Commands,
 	players: ^core.Table(F4_Player),
 	npcs: ^core.Table(F4_NPC),
@@ -320,8 +310,11 @@ f4_gameplay_tick :: proc(
 	if time.resimulating || cache == nil || cache.missing || !cache.world_ready {return}
 
 	ensure_f4_audio_cues(cache, m)
+	combat_ensure_materials(cache, assets)
+	combat_ensure_sfx(cache, m)
+	combat_sync_weapon_stats(cache)
 	spawn_player_if_needed(cache, commands, players)
-	spawn_pending_npcs(cache, commands)
+	npc_spawn_pending(cache, assets, commands)
 
 	dt := f32(time.dt)
 
@@ -357,71 +350,123 @@ f4_gameplay_tick :: proc(
 	}
 	rpg_tick_effects(&cache.rpg, dt)
 
-	// Consume queued game actions
+	// Consume queued game actions (preserve held booleans)
 	act: F4_Action_Queue
 	if actions != nil {
 		act = actions^
-		actions^ = {}
+		actions.fire = false
+		actions.reload = false
+		actions.interact = false
+		actions.pipboy = false
+		actions.vats = false
+		actions.camera_toggle = false
+		actions.jump = false
+		actions.crouch = false
+		actions.bash = false
+		actions.grenade = false
+		actions.vats_next_part = false
+		actions.vats_exec = false
+		actions.vats_crit = false
 	}
+	cache.last_player_shot_s += dt
+	if cache.fire_cooldown > 0 {cache.fire_cooldown = max(cache.fire_cooldown - dt, 0)}
 
-	// Update player controller, look, interact, combat, VATS, Pip-Boy, and camera sync
+	// Update player controller, look, movement (crouch/sprint/jump), VATS, combat, interact, and camera sync
+	active_player: ^F4_Player
+	active_player_ent: core.Entity
+	active_player_pos: [3]f32
+
 	pit := core.rows(players)
 	for pe, _ in core.each(&pit) {
 		p := core.edit(players, pe)
 		if p == nil {continue}
+		active_player = p
+		active_player_ent = pe
 
 		if act.pipboy {p.pipboy_open = !p.pipboy_open}
+		if act.crouch && !p.pipboy_open {cache.player_crouching = !cache.player_crouching}
+		cache.player_aiming = act.aim_held && !p.pipboy_open && !cache.vats.active
 		if cache.rpg.initialized {
 			p.max_health = rpg_av_max(&cache.rpg, .Health)
 			p.health = rpg_av_current(&cache.rpg, .Health)
 			p.max_ap = rpg_av_max(&cache.rpg, .ActionPoints)
-		}
-		if act.vats {
-			if p.ap >= 15 || p.vats_active {p.vats_active = !p.vats_active}
-		}
-		if p.vats_active {
-			if cache.rpg.initialized {
-				cache.rpg.avs[.ActionPoints].damage = min(cache.rpg.avs[.ActionPoints].damage + 18.0 * dt, p.max_ap)
-				p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
-			} else {
-				p.ap = max(p.ap - 18.0 * dt, 0)
-			}
-			if p.ap <= 0 {p.vats_active = false}
-		} else {
-			if cache.rpg.initialized {
-				cache.rpg.avs[.ActionPoints].damage = max(cache.rpg.avs[.ActionPoints].damage - 12.0 * dt, 0)
-				p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
-			} else {
-				p.ap = min(p.ap + 12.0 * dt, p.max_ap)
-			}
+			p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
 		}
 
 		// Mouse / stick look
 		look := inp.vector(look_in, .Look)
-		if !p.pipboy_open {
-			p.yaw -= look.x * 0.0025
-			p.pitch = clamp(p.pitch + look.y * 0.0025, -1.35, 1.35)
+		if !p.pipboy_open && !cache.vats.active {
+			sens := cache.player_aiming ? f32(0.0015) : f32(0.0025)
+			p.yaw -= look.x * sens
+			p.pitch = clamp(p.pitch + look.y * sens, -1.35, 1.35)
 		}
 
-		// Movement via Character_Move (with basic swimming buoyancy when below cell water plane)
+		// Movement via Character_Move (crouch, sprint, jump, and swimming buoyancy)
 		mv := inp.vector(move_in, .Move)
 		fwd := [3]f32{-math.sin(p.yaw), 0, -math.cos(p.yaw)}
 		right := [3]f32{math.cos(p.yaw), 0, -math.sin(p.yaw)}
 		cur_pos := [3]f32{0, 0.05, 0}
 		if tr, tok := core.get(transforms, pe); tok {cur_pos = tr.position}
+		grounded := true
+		if cs, csok := core.get(char_states, pe); csok {grounded = cs.standing}
+		cache.player_grounded = grounded
 		swimming := cache.has_water_level && cur_pos.y < cache.water_height_mirai - 0.75
 		cache.player_swimming = swimming
-		move_speed := swimming ? PLAYER_WALK_SPEED * 0.65 : PLAYER_WALK_SPEED
+
+		sprinting := act.sprint_held && mv.y > 0.2 && !cache.player_crouching && !swimming && !cache.vats.active && p.ap > 4.0
+		cache.player_sprinting = sprinting
+		move_speed := PLAYER_WALK_SPEED
+		if swimming {
+			move_speed = PLAYER_WALK_SPEED * 0.65
+		} else if cache.player_crouching {
+			move_speed = PLAYER_WALK_SPEED * 0.55
+		} else if sprinting {
+			move_speed = PLAYER_SPRINT_SPEED
+		}
+
+		// AP drain (sprint) or regen (out of VATS & not sprinting)
+		if sprinting {
+			if cache.rpg.initialized {
+				cache.rpg.avs[.ActionPoints].damage = min(cache.rpg.avs[.ActionPoints].damage + 16.0 * dt, p.max_ap)
+				p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
+			} else {
+				p.ap = max(p.ap - 16.0 * dt, 0)
+			}
+		} else if !cache.vats.active {
+			if cache.rpg.initialized {
+				cache.rpg.avs[.ActionPoints].damage = max(cache.rpg.avs[.ActionPoints].damage - 14.0 * dt, 0)
+				p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
+			} else {
+				p.ap = min(p.ap + 14.0 * dt, p.max_ap)
+			}
+		}
+
 		wish := linalg.normalize0(fwd * mv.y + right * mv.x) * move_speed
-		if p.pipboy_open {wish = {}}
+		if p.pipboy_open || cache.vats.active {wish = {}}
 		cache.player_speed = linalg.length(wish)
+
+		// Footstep SFX cadence when walking/sprinting on ground
+		if grounded && !swimming && cache.player_speed > 0.8 {
+			cache.footstep_accum += dt * (sprinting ? 1.5 : (cache.player_crouching ? 0.55 : 1.0))
+			if cache.footstep_accum >= 0.44 {
+				cache.footstep_accum = 0
+				if m != nil && cache.sound_footstep != {} {mixer.voice_play(m, cache.sound_footstep)}
+			}
+		}
+
+		launch_vel := [3]f32{}
+		if swimming {
+			launch_vel = {0, 2.2, 0}
+		} else if act.jump && grounded && !p.pipboy_open && !cache.vats.active {
+			launch_vel = {0, 5.4, 0}
+		}
 
 		if cm := core.edit(char_moves, pe); cm != nil {
 			cm.value.ground = {velocity = wish, force = 1800}
-			cm.value.air = {velocity = wish, force = swimming ? 1200 : 400}
+			cm.value.air = {velocity = wish, force = swimming ? 1200 : 450}
 			cm.value.yaw = p.yaw
-			cm.value.pace = p.vats_active ? 0.25 : 1.0
-			cm.value.launch = swimming ? [3]f32{0, 2.2, 0} : [3]f32{}
+			cm.value.pace = cache.vats.active ? 0.15 : 1.0
+			cm.value.launch = launch_vel
 		}
 		if swimming {
 			if tr := core.edit(transforms, pe); tr != nil {
@@ -433,7 +478,7 @@ f4_gameplay_tick :: proc(
 		}
 
 		// Hold player at exact saved/teleported floor until solid floor collider exists under feet (or player moves)
-		if ((cache.has_fos && cache.fos.has_player_loc) || cache.has_pos_override) && mv == {0, 0} && !swimming {
+		if ((cache.has_fos && cache.fos.has_player_loc) || cache.has_pos_override) && mv == {0, 0} && !swimming && !act.jump {
 			has_floor := false
 			if physics.ptr != nil && (cache.refs_spawned >= 160 || len(cache.pending_refs) == 0) {
 				if _, hok := phys.raycast(physics, {0, 0.5, 0}, {0, -1, 0}, 2.2, ignore = pe); hok {
@@ -447,23 +492,169 @@ f4_gameplay_tick :: proc(
 			}
 		}
 
-		// Camera sync (3rd-person over-the-shoulder or 1st-person) + player character visual sync
 		player_pos := [3]f32{0, 0.05, 0}
-		if tr, ok := core.get(transforms, pe); ok {
-			player_pos = tr.position
-		}
+		if tr, ok := core.get(transforms, pe); ok {player_pos = tr.position}
+		active_player_pos = player_pos
 		cache.player_world_pos = player_pos
 		cache.player_world_yaw = p.yaw
-		eye := player_pos + {0, PLAYER_EYE_HEIGHT, 0}
+		cache.player_cam_pitch = p.pitch
+
+		eye_h := cache.player_crouching ? PLAYER_CROUCH_EYE_HEIGHT : PLAYER_EYE_HEIGHT
+		eye := player_pos + {0, eye_h, 0}
 		dir := look_direction(p.yaw, p.pitch)
 		cam_rot := look_quat(p.yaw, p.pitch)
+
+		// V.A.T.S. Toggle (Q) & Body-Part Target Lock + Shot Queue + Critical Execution
+		if act.vats && !p.pipboy_open {
+			if cache.vats.active {
+				cache.vats.active = false
+				cache.vats.executing = false
+				cache.vats.queued_count = 0
+				p.vats_active = false
+			} else {
+				// Find nearest living NPC inside front view cone (<= 45m)
+				best_e: core.Entity
+				best_d := f32(45.0)
+				nit := core.rows(npcs)
+				for ne, _ in core.each(&nit) {
+					npc, nok := core.get(npcs, ne)
+					if !nok || !npc.alive {continue}
+					ntr, tok := core.get(transforms, ne)
+					if !tok {continue}
+					to_n := (ntr.position + {0, 1.1, 0}) - eye
+					d := linalg.length(to_n)
+					if d > best_d || d < 0.5 {continue}
+					if linalg.dot(to_n / d, dir) < 0.35 {continue}
+					best_d = d
+					best_e = ne
+				}
+				if best_e != {} {
+					cache.vats.active = true
+					cache.vats.target = best_e
+					cache.vats.part = .Torso
+					cache.vats.queued_count = 0
+					cache.vats.executing = false
+					cache.vats.use_crit_next = false
+					p.vats_active = true
+					if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+				} else if hud != nil {
+					base.text_set(hud.notification[:], "V.A.T.S.: No valid targets in sight")
+				}
+			}
+		}
+
+		// Handle V.A.T.S. targeting, queuing, criticals, and burst execution
+		if cache.vats.active {
+			t_npc, tok := core.get(npcs, cache.vats.target)
+			t_tr, ttr_ok := core.get(transforms, cache.vats.target)
+			if !tok || !ttr_ok || !t_npc.alive {
+				cache.vats.active = false
+				cache.vats.executing = false
+				cache.vats.queued_count = 0
+				p.vats_active = false
+			} else {
+				// Smoothly aim camera toward selected body part
+				aim_pt := t_tr.position + {0, combat_vats_part_height_offset(cache.vats.part), 0}
+				to_t := linalg.normalize0(aim_pt - eye)
+				p.yaw = math.atan2(-to_t.x, -to_t.z)
+				p.pitch = clamp(math.asin(clamp(to_t.y, -0.95, 0.95)), -1.2, 1.2)
+				dir = look_direction(p.yaw, p.pitch)
+				cam_rot = look_quat(p.yaw, p.pitch)
+
+				if !cache.vats.executing {
+					if act.vats_next_part {
+						cache.vats.part = F4_Body_Part((int(cache.vats.part) + 1) % 6)
+						if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+					}
+					if act.vats_crit && cache.vats.crit_meter >= 1.0 {
+						cache.vats.use_crit_next = true
+						if hud != nil {base.text_set(hud.notification[:], "CRITICAL HIT ARMED (100% HIT, 2x DMG)")}
+					}
+					if act.fire && int(cache.vats.queued_count) < len(cache.vats.queued) {
+						cost := cache.weapon_rt.ap_cost
+						if p.ap >= cost {
+							cache.vats.queued[cache.vats.queued_count] = cache.vats.part
+							cache.vats.queued_count += 1
+							if cache.rpg.initialized {
+								cache.rpg.avs[.ActionPoints].damage = min(cache.rpg.avs[.ActionPoints].damage + cost, p.max_ap)
+								p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
+							} else {
+								p.ap = max(p.ap - cost, 0)
+							}
+							if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+						}
+					}
+					if act.vats_exec {
+						if cache.vats.queued_count == 0 && p.ap >= cache.weapon_rt.ap_cost {
+							cache.vats.queued[0] = cache.vats.part
+							cache.vats.queued_count = 1
+							if cache.rpg.initialized {
+								cache.rpg.avs[.ActionPoints].damage = min(cache.rpg.avs[.ActionPoints].damage + cache.weapon_rt.ap_cost, p.max_ap)
+								p.ap = rpg_av_current(&cache.rpg, .ActionPoints)
+							}
+						}
+						if cache.vats.queued_count > 0 {
+							cache.vats.executing = true
+							cache.vats.exec_timer = 0
+						}
+					}
+				} else {
+					cache.vats.exec_timer -= dt
+					if cache.vats.exec_timer <= 0 && cache.vats.queued_count > 0 {
+						cache.vats.exec_timer = 0.24
+						part := cache.vats.queued[0]
+						for qi in 1 ..< int(cache.vats.queued_count) {
+							cache.vats.queued[qi - 1] = cache.vats.queued[qi]
+						}
+						cache.vats.queued_count -= 1
+						is_crit := cache.vats.use_crit_next
+						if is_crit {
+							cache.vats.use_crit_next = false
+							cache.vats.crit_meter = 0
+						}
+						if p.ammo > 0 || cache.weapon_rt.is_melee {
+							if !cache.weapon_rt.is_melee {p.ammo -= 1}
+							p.shots_fired += 1
+							cache.fire_anim = 0.22
+							cache.last_player_shot_s = 0
+							combat_play_weapon_sfx(cache, m)
+							per := cache.rpg.initialized ? rpg_av_max(&cache.rpg, .Perception) : 5.0
+							lck := cache.rpg.initialized ? rpg_av_max(&cache.rpg, .Luck) : 4.0
+							dist := linalg.distance(t_tr.position, player_pos)
+							chance := is_crit ? i32(100) : combat_vats_hit_chance(dist, per, part, cache.player_crouching)
+							roll := i32((u32(p.shots_fired) * 37 + u32(cache.anim_time * 100.0)) % 100)
+							if roll < chance {
+								if npc_mut := core.edit(npcs, cache.vats.target); npc_mut != nil {
+									combat_damage_npc(cache, p, npc_mut, cache.weapon_rt.damage, part, is_crit, hud, m)
+									if !is_crit {
+										cache.vats.crit_meter = min(cache.vats.crit_meter + 0.22 + lck * 0.025, 1.0)
+									}
+								}
+							} else if hud != nil {
+								base.text_set(hud.notification[:], fmt.tprintf("V.A.T.S. [%s] Missed (%d%%)", combat_vats_part_name(part), chance))
+							}
+							combat_spawn_projectile(
+								cache, commands, eye + dir * 0.5, dir,
+								cache.weapon_rt.proj_speed, 0, 0, 0, 0,
+								true, cache.weapon_rt.is_beam, is_crit, part, pe,
+							)
+						}
+						if cache.vats.queued_count == 0 {
+							cache.vats.executing = false
+							cache.vats.active = false
+							p.vats_active = false
+						}
+					}
+				}
+			}
+		}
 
 		// Sync equipped character visual meshes with player feet & facing yaw
 		if len(cache.player_visual_ents) > 0 {
 			pyq := linalg.quaternion_angle_axis_f32(p.yaw, {0, 1, 0})
 			prot: mm.Quat
 			prot.x, prot.y, prot.z, prot.w = pyq.x, pyq.y, pyq.z, pyq.w
-			vis_pos := player_pos + {0, 1.66, 0} // FO4 skinned meshes have neck origin at z=0 (~1.66m above feet)
+			vis_pos := player_pos + {0, cache.player_crouching ? 1.38 : 1.66, 0}
 			vis_scale := cache.third_person ? [3]f32{1, 1, 1} : [3]f32{0, 0, 0}
 			for ve in cache.player_visual_ents {
 				if vtr := core.edit(transforms, ve); vtr != nil {
@@ -476,9 +667,10 @@ f4_gameplay_tick :: proc(
 
 		cam_pos := eye
 		if cache.third_person {
-			// Over-the-shoulder 3rd-person framing matching Fallout 4 default (character in lower-left third)
-			cam_pos = player_pos + {0, 1.72, 0} - dir * 1.56 + right * 0.24
+			cam_dist := cache.player_aiming ? f32(1.15) : f32(1.56)
+			cam_pos = player_pos + {0, eye_h + 0.07, 0} - dir * cam_dist + right * 0.24
 		}
+		cache.player_cam_pos = cam_pos
 
 		cit := core.rows(cameras)
 		for ce, _ in core.each(&cit) {
@@ -588,22 +780,19 @@ f4_gameplay_tick :: proc(
 			}
 		}
 
-		// Reload action (R) — pulls from real caliber ammo reserve in BGSInventoryList when available
-		if act.reload {
-			need := PLAYER_MAG_SIZE - p.ammo
+		// Reload action (R) — uses real WEAP mag capacity + reserve ammo + reload SFX
+		if act.reload && !cache.vats.active {
+			mag_cap := max(cache.weapon_rt.mag_size, 1)
+			need := mag_cap - p.ammo
 			if need > 0 {
-				eq_ammo_id := u32(0)
-				for it in cache.rpg.items {
-					if it.equipped && it.kind == port.TAG_WEAP {
-						eq_ammo_id = it.ammo_id
-						break
-					}
-				}
+				eq_ammo_id := cache.weapon_rt.ammo_id
 				if eq_ammo_id != 0 {
 					avail := cache.rpg.ammo_counts[eq_ammo_id]
 					take := min(need, avail)
 					if take > 0 {
 						p.ammo += take
+						cache.reload_anim = 1.1
+						if m != nil && cache.sound_reload != {} {mixer.voice_play(m, cache.sound_reload)}
 						for it, idx in cache.rpg.items {
 							if it.form_id == eq_ammo_id {
 								rpg_remove_item(cache, idx, take)
@@ -615,49 +804,59 @@ f4_gameplay_tick :: proc(
 						base.text_set(hud.notification[:], "No reserve ammo for equipped weapon")
 					}
 				} else {
-					p.ammo = PLAYER_MAG_SIZE
+					p.ammo = mag_cap
+					cache.reload_anim = 1.1
+					if m != nil && cache.sound_reload != {} {mixer.voice_play(m, cache.sound_reload)}
 					if hud != nil {base.text_set(hud.notification[:], "Reloaded weapon")}
 				}
 			}
 		}
 
-		// Fire action (LMB): raycast combat + real WEAP damage + Perk multiplier + XP on kill
-		if act.fire && !p.pipboy_open {
-			if p.ammo > 0 {
+		// Melee Bash (F) & Frag Grenade (G)
+		if act.bash && !p.pipboy_open && !cache.vats.active && cache.fire_cooldown <= 0 {
+			combat_melee_bash(cache, p, pe, eye, dir, npcs, physics, hud, m)
+		}
+		if act.grenade && !p.pipboy_open && !cache.vats.active {
+			combat_throw_grenade(cache, commands, pe, eye, dir, hud, m)
+		}
+
+		// Fire action (LMB): real WEAP+OMOD fire rate, projectiles (ballistic/beam/explosive), recoil & melee
+		want_fire := act.fire || (cache.weapon_rt.is_auto && act.fire_held)
+		if want_fire && !p.pipboy_open && !cache.vats.active && cache.fire_cooldown <= 0 {
+			if cache.weapon_rt.is_melee {
+				combat_melee_bash(cache, p, pe, eye, dir, npcs, physics, hud, m)
+			} else if p.ammo > 0 {
 				p.ammo -= 1
 				p.shots_fired += 1
-				cache.fire_anim = 0.25
-				if m != nil && cache.sound_fire != {} {
-					mixer.voice_play(m, cache.sound_fire)
-				}
-				if physics.ptr != nil {
-					if hit, hok := phys.raycast(physics, eye, dir, PLAYER_FIRE_DIST, ignore = pe); hok {
-						if npc := core.edit(npcs, hit.entity); npc != nil && npc.alive {
-							base_dmg := f32(20.0)
-							for it in cache.rpg.items {
-								if it.equipped && it.kind == port.TAG_WEAP && it.damage > 0 {
-									base_dmg = it.damage
-									break
-								}
-							}
-							dmg := base_dmg * (p.vats_active ? f32(1.5) : f32(1.0)) * rpg_damage_multiplier(&cache.rpg)
-							npc.health = max(npc.health - dmg, 0)
-							p.hits += 1
-							if npc.health <= 0 {
-								npc.alive = false
-								leveled := rpg_add_xp(&cache.rpg, 35.0)
-								if hud != nil {
-									if leveled {
-										base.text_set(hud.notification[:], fmt.tprintf("LEVEL UP! Level %d (+35 XP)", cache.rpg.level))
-									} else {
-										base.text_set(hud.notification[:], fmt.tprintf("Defeated %s (+35 XP)", base.text_get(npc.name[:])))
-									}
-								}
-							} else if hud != nil {
-								base.text_set(hud.notification[:], fmt.tprintf("Hit %s (%.0f HP)", base.text_get(npc.name[:]), npc.health))
+				cache.fire_anim = 0.22
+				cache.fire_cooldown = cache.weapon_rt.fire_delay
+				cache.last_player_shot_s = 0
+				combat_play_weapon_sfx(cache, m)
+
+				// Mild authentic recoil kick on camera pitch
+				p.pitch = clamp(p.pitch + (cache.player_aiming ? 0.012 : 0.024), -1.35, 1.35)
+
+				if cache.weapon_rt.is_beam {
+					// Energy beam: hitscan + visible laser bolt
+					if physics.ptr != nil {
+						if hit, hok := phys.raycast(physics, eye, dir, cache.weapon_rt.max_range, ignore = pe); hok {
+							if npc := core.edit(npcs, hit.entity); npc != nil && npc.alive {
+								combat_damage_npc(cache, p, npc, cache.weapon_rt.damage, .Torso, false, hud, m)
 							}
 						}
 					}
+					combat_spawn_projectile(
+						cache, commands, eye + dir * 0.6, dir,
+						120.0, 0, 0, 0, 0,
+						true, true, false, .Torso, pe,
+					)
+				} else {
+					combat_spawn_projectile(
+						cache, commands, eye + dir * 0.6, dir,
+						cache.weapon_rt.proj_speed, cache.weapon_rt.proj_gravity,
+						cache.weapon_rt.damage, cache.weapon_rt.expl_radius, cache.weapon_rt.expl_damage,
+						true, false, false, .Torso, pe,
+					)
 				}
 			} else if hud != nil {
 				base.text_set(hud.notification[:], "Out of ammo — press R to reload")
@@ -673,14 +872,44 @@ f4_gameplay_tick :: proc(
 			port.pex_vm_clear_events(&cache.vm)
 		}
 
-		// Update HUD state
+		// Update HUD state (HP, AP, Crit, Ammo+Reserve, Stealth, V.A.T.S. body-part readout)
 		if hud != nil {
 			hud.health_pct = p.max_health > 0 ? p.health / p.max_health : 0
 			hud.ap_pct = p.max_ap > 0 ? p.ap / p.max_ap : 0
+			hud.crit_pct = clamp(cache.vats.crit_meter, 0.0, 1.0)
 			hud.ammo = p.ammo
 			hud.pipboy_open = p.pipboy_open
-			hud.vats_active = p.vats_active
+			hud.vats_active = cache.vats.active
 			hud.npc_count = i32(core.count(npcs))
+			res_ammo := cache.weapon_rt.ammo_id != 0 ? cache.rpg.ammo_counts[cache.weapon_rt.ammo_id] : 0
+			if cache.weapon_rt.is_melee {
+				base.text_set(hud.ammo_text[:], "MELEE")
+			} else {
+				base.text_set(hud.ammo_text[:], fmt.tprintf("AMMO %d / %d", p.ammo, res_ammo))
+			}
+			if cache.player_crouching || cache.stealth_state > 0 {
+				switch cache.stealth_state {
+				case 0:  base.text_set(hud.stealth_text[:], "[ HIDDEN ]")
+				case 1:  base.text_set(hud.stealth_text[:], "[ CAUTION ]")
+				case:    base.text_set(hud.stealth_text[:], "[ DANGER ]")
+				}
+			} else {
+				base.text_set(hud.stealth_text[:], "")
+			}
+			if cache.vats.active {
+				if t_npc, tok := core.get(npcs, cache.vats.target); tok {
+					dist := f32(10.0)
+					if ttr, ttok := core.get(transforms, cache.vats.target); ttok {
+						dist = linalg.distance(ttr.position, player_pos)
+					}
+					per := cache.rpg.initialized ? rpg_av_max(&cache.rpg, .Perception) : 5.0
+					pct := combat_vats_hit_chance(dist, per, cache.vats.part, cache.player_crouching)
+					crit_str := cache.vats.crit_meter >= 1.0 ? " [X CRIT]" : ""
+					base.text_set(hud.vats_text[:], fmt.tprintf("V.A.T.S. %s (%d HP) | %s %d%% | Q:%d [-> Part / LMB Queue / Enter Fire]%s",
+						base.text_get(t_npc.name[:]), i32(t_npc.health),
+						combat_vats_part_name(cache.vats.part), pct, cache.vats.queued_count, crit_str))
+				}
+			}
 			base.text_set(hud.interact_prompt[:], prompt)
 			loc_name := "Sanctuary Hills"
 			if cache.has_fos && cache.fos.player_location != "" {
@@ -703,26 +932,7 @@ f4_gameplay_tick :: proc(
 		break
 	}
 
-	// Update NPC patrol behavior
-	nit := core.rows(npcs)
-	for ne, _ in core.each(&nit) {
-		npc := core.edit(npcs, ne)
-		if npc == nil {continue}
-		cm := core.edit(char_moves, ne)
-		if cm == nil {continue}
-		if !npc.alive {
-			cm.value.ground = {}
-			continue
-		}
-		npc.patrol_angle += dt * 0.45
-		target := npc.home_pos + {math.cos(npc.patrol_angle) * NPC_PATROL_RADIUS, 0, math.sin(npc.patrol_angle) * NPC_PATROL_RADIUS}
-		cur_pos := npc.home_pos
-		if tr, ok := core.get(transforms, ne); ok {cur_pos = tr.position}
-		delta := target - cur_pos
-		delta.y = 0
-		dir := linalg.normalize0(delta)
-		cm.value.ground = {velocity = dir * NPC_PATROL_SPEED, force = 800}
-		cm.value.yaw = math.atan2(-dir.x, -dir.z)
-	}
-	_ = char_states
+	// Tick active projectiles and NPC NavMesh A* / faction / combat AI
+	combat_tick_projectiles(cache, commands, active_player, active_player_ent, active_player_pos, npcs, transforms, physics, hud, m, dt)
+	npc_tick_ai(cache, commands, active_player, active_player_ent, active_player_pos, npcs, transforms, char_moves, m, dt)
 }

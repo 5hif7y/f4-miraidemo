@@ -86,6 +86,23 @@ TAG_TNAM :: FourCC{'T', 'N', 'A', 'M'}
 TAG_TX00 :: FourCC{'T', 'X', '0', '0'}
 TAG_TX01 :: FourCC{'T', 'X', '0', '1'}
 TAG_TX07 :: FourCC{'T', 'X', '0', '7'}
+TAG_PROJ :: FourCC{'P', 'R', 'O', 'J'}
+TAG_EXPL :: FourCC{'E', 'X', 'P', 'L'}
+TAG_FACT :: FourCC{'F', 'A', 'C', 'T'}
+TAG_OTFT :: FourCC{'O', 'T', 'F', 'T'}
+TAG_PACK :: FourCC{'P', 'A', 'C', 'K'}
+TAG_SNDR :: FourCC{'S', 'N', 'D', 'R'}
+TAG_SOUN :: FourCC{'S', 'O', 'U', 'N'}
+TAG_RACE :: FourCC{'R', 'A', 'C', 'E'}
+TAG_ACBS :: FourCC{'A', 'C', 'B', 'S'}
+TAG_AIDT :: FourCC{'A', 'I', 'D', 'T'}
+TAG_DOFT :: FourCC{'D', 'O', 'F', 'T'}
+TAG_PKID :: FourCC{'P', 'K', 'I', 'D'}
+TAG_RNAM :: FourCC{'R', 'N', 'A', 'M'}
+TAG_INAM :: FourCC{'I', 'N', 'A', 'M'}
+TAG_XNAM :: FourCC{'X', 'N', 'A', 'M'}
+TAG_CRDT :: FourCC{'C', 'R', 'D', 'T'}
+TAG_ANAM :: FourCC{'A', 'N', 'A', 'M'}
 
 RECORD_FLAG_ESM        :: u32(0x0000_0001)
 RECORD_FLAG_ESL        :: u32(0x0000_0200)
@@ -149,6 +166,13 @@ Land_Info :: struct {
 	record_idx:  u32,
 }
 
+Navm_Info :: struct {
+	form_id:     u32,
+	cell_id:     u32,
+	world_id:    u32,
+	record_idx:  u32,
+}
+
 Cell_Grup_Span :: struct {
 	start:    int,
 	end:      int,
@@ -171,6 +195,7 @@ Form_Store :: struct {
 	materialized_cells: map[u32]bool,
 	refs:               [dynamic]Ref_Info,
 	lands:              [dynamic]Land_Info,
+	navms:              [dynamic]Navm_Info,
 	world_water_height: map[u32]f32, // world_id -> default water Z (FO4 units)
 	kind_counts:        map[FourCC]u32,
 	// Owns copies of strings that came from compressed records.
@@ -510,6 +535,13 @@ parse_group_range :: proc(
 				world_id   = cur_world,
 				record_idx = rec_idx,
 			})
+		} else if tag == TAG_NAVM {
+			append(&store.navms, Navm_Info{
+				form_id    = form_id,
+				cell_id    = cur_cell,
+				world_id   = cur_world,
+				record_idx = rec_idx,
+			})
 		}
 
 		pos = next_pos
@@ -562,6 +594,7 @@ esm_load_buffer :: proc(raw: []u8, allocator := context.allocator, lazy_cells :=
 	store.materialized_cells = make(map[u32]bool, 64, allocator)
 	store.refs = make([dynamic]Ref_Info, 0, ref_cap, allocator)
 	store.lands = make([dynamic]Land_Info, 0, 1024, allocator)
+	store.navms = make([dynamic]Navm_Info, 0, 1024, allocator)
 	store.world_water_height = make(map[u32]f32, 64, allocator)
 	store.kind_counts = make(map[FourCC]u32, 128, allocator)
 	store.owned_strings = make([dynamic]string, 0, 65536, allocator)
@@ -587,6 +620,7 @@ esm_destroy :: proc(store: ^Form_Store) {
 	delete(store.materialized_cells)
 	delete(store.refs)
 	delete(store.lands)
+	delete(store.navms)
 	delete(store.world_water_height)
 	delete(store.kind_counts)
 	for s in store.owned_strings {delete(s, alloc)}
@@ -1467,4 +1501,361 @@ esm_decode_perk :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic
 		}
 	}
 	return info, true
+}
+
+Weapon_Stats :: struct {
+	ammo_id:       u32,
+	proj_id:       u32,
+	fire_sound_id: u32,
+	damage:        f32,
+	attack_delay:  f32,
+	reload_speed:  f32,
+	reach:         f32,
+	min_range:     f32,
+	max_range:     f32,
+	weight:        f32,
+	value:         u32,
+	ap_cost:       f32,
+	mag_capacity:  i32,
+	crit_mult:     f32,
+	is_automatic:  bool,
+	is_melee:      bool,
+}
+
+// Decodes full WEAP combat statistics (DNAM + CRDT + SNAM + AMMO.DATA + default OMOD bonuses).
+esm_decode_weapon_stats :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (ws: Weapon_Stats, ok: bool) {
+	if rec.kind != TAG_WEAP {return {}, false}
+	ws.attack_delay = 0.28
+	ws.reload_speed = 1.0
+	ws.reach = 1.8
+	ws.min_range = 10.0
+	ws.max_range = 90.0
+	ws.ap_cost = 25.0
+	ws.mag_capacity = 12
+	ws.crit_mult = 2.0
+
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		switch tag {
+		case TAG_DNAM:
+			if len(sdata) >= 54 {
+				ws.ammo_id = get_u32le(sdata, 0)
+				spd := get_f32le(sdata, 4)
+				rspd := get_f32le(sdata, 8)
+				reach := get_f32le(sdata, 12)
+				min_r := get_f32le(sdata, 16)
+				max_r := get_f32le(sdata, 20)
+				delay := get_f32le(sdata, 24)
+				ws.weight = get_f32le(sdata, 44)
+				ws.value = get_u32le(sdata, 48)
+				dmg16, _ := endian.get_u16(sdata[52:54], .Little)
+				if dmg16 > 0 {ws.damage = f32(dmg16)}
+				if delay >= 0.05 && delay <= 5.0 {
+					ws.attack_delay = delay
+				} else if spd > 0.1 && spd < 20.0 {
+					ws.attack_delay = clamp(0.45 / spd, 0.08, 2.0)
+				}
+				if rspd >= 0.2 && rspd <= 5.0 {ws.reload_speed = rspd}
+				if reach > 0.2 && reach < 10.0 {ws.reach = reach}
+				if min_r > 0 && min_r < 20000 {ws.min_range = min_r * (1.0 / 70.0)}
+				if max_r > 10 && max_r < 40000 {ws.max_range = clamp(max_r * (1.0 / 70.0), 15.0, 180.0)}
+				if len(sdata) >= 58 {
+					fl := get_u32le(sdata, 54)
+					ws.is_automatic = (fl & 0x0000_0020) != 0
+				}
+				if len(sdata) >= 72 {
+					ap := get_f32le(sdata, 68)
+					if ap >= 5.0 && ap <= 80.0 {ws.ap_cost = ap}
+				}
+				if len(sdata) >= 112 {
+					cap16, _ := endian.get_u16(sdata[108:110], .Little)
+					if cap16 >= 1 && cap16 <= 500 {
+						ws.mag_capacity = i32(cap16)
+					} else {
+						cap16b, _ := endian.get_u16(sdata[110:112], .Little)
+						if cap16b >= 1 && cap16b <= 500 {ws.mag_capacity = i32(cap16b)}
+					}
+				}
+				ok = true
+			}
+		case TAG_CRDT:
+			if len(sdata) >= 4 {
+				cm := get_f32le(sdata, 0)
+				if cm >= 1.2 && cm <= 5.0 {ws.crit_mult = cm}
+			}
+		case TAG_SNAM:
+			if len(sdata) >= 4 && ws.fire_sound_id == 0 {
+				ws.fire_sound_id = get_u32le(sdata, 0)
+			}
+		}
+	}
+
+	low := ascii_to_lower(rec.edid, context.temp_allocator)
+	if ws.ammo_id == 0 || strings.contains(low, "baton") || strings.contains(low, "knife") ||
+		strings.contains(low, "sword") || strings.contains(low, "sledge") || strings.contains(low, "bat") ||
+		strings.contains(low, "wrench") || strings.contains(low, "machete") || strings.contains(low, "tireiron") ||
+		strings.contains(low, "unarmed") {
+		if ws.ammo_id == 0 {ws.is_melee = true}
+	}
+	if ws.damage <= 0 {ws.damage = ws.is_melee ? 16.0 : 18.0}
+
+	// Resolve projectile FormID from AMMO.DATA (offset 0 = PROJ FormID)
+	if ws.ammo_id != 0 {
+		if arec, aok := esm_find_by_id(store, ws.ammo_id); aok && arec.kind == TAG_AMMO {
+			ascratch := make([dynamic]u8, 0, 512, context.temp_allocator)
+			if apay, pok := esm_record_payload(store, arec, &ascratch); pok {
+				acur := subrecord_cursor(apay)
+				for {
+					atag, adata, asok := subrecord_next(&acur)
+					if !asok {break}
+					if atag == TAG_DATA && len(adata) >= 4 {
+						ws.proj_id = get_u32le(adata, 0)
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Apply default OMOD attachment modifiers (OBTS -> OMOD EDID/DATA bonuses)
+	oscratch := make([dynamic]u8, 0, 2048, context.temp_allocator)
+	if omods, ook := esm_decode_weap_default_omods(store, rec, &oscratch, context.temp_allocator); ook {
+		for oid in omods {
+			orec, orok := esm_find_by_id(store, oid)
+			if !orok || orec.kind != TAG_OMOD {continue}
+			oed := ascii_to_lower(orec.edid, context.temp_allocator)
+			if strings.contains(oed, "auto") {ws.is_automatic = true; ws.attack_delay = min(ws.attack_delay, 0.13)}
+			if strings.contains(oed, "heavy") || strings.contains(oed, "powerful") || strings.contains(oed, "hardened") {
+				ws.damage *= 1.2
+			}
+			if strings.contains(oed, "large") || strings.contains(oed, "drum") {
+				ws.mag_capacity = max(ws.mag_capacity, 24)
+			}
+		}
+	}
+	return ws, ok
+}
+
+Proj_Info :: struct {
+	flags:        u16,
+	proj_type:    u16, // 1=Missile, 2=Lobber, 4=Beam, 8=Flame, 16=Cone, 64=Arrow
+	gravity:      f32,
+	speed:        f32,
+	range:        f32,
+	explosion_id: u32,
+	sound_id:     u32,
+	is_hitscan:   bool,
+	is_beam:      bool,
+	is_explosive: bool,
+}
+
+esm_decode_proj :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (p: Proj_Info, ok: bool) {
+	if rec.kind != TAG_PROJ {return {}, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if (tag == TAG_DNAM || tag == TAG_DATA) && len(sdata) >= 24 {
+			p.flags, _ = endian.get_u16(sdata[0:2], .Little)
+			p.proj_type, _ = endian.get_u16(sdata[2:4], .Little)
+			p.gravity = get_f32le(sdata, 4)
+			p.speed = get_f32le(sdata, 8)
+			p.range = get_f32le(sdata, 12)
+			if len(sdata) >= 28 {
+				p.explosion_id = get_u32le(sdata, 20)
+				p.sound_id = get_u32le(sdata, 24)
+			}
+			p.is_hitscan = (p.flags & 0x0001) != 0
+			p.is_explosive = (p.flags & 0x0002) != 0 || p.explosion_id != 0
+			p.is_beam = p.proj_type == 4 || (p.flags & 0x0020) != 0
+			return p, true
+		}
+	}
+	return {}, false
+}
+
+Expl_Info :: struct {
+	force:    f32,
+	damage:   f32,
+	radius:   f32,
+	sound_id: u32,
+}
+
+esm_decode_expl :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (e: Expl_Info, ok: bool) {
+	if rec.kind != TAG_EXPL {return {}, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_DATA && len(sdata) >= 36 {
+			e.sound_id = get_u32le(sdata, 12)
+			e.force = get_f32le(sdata, 24)
+			e.damage = get_f32le(sdata, 28)
+			e.radius = get_f32le(sdata, 32)
+			return e, true
+		}
+	}
+	return {}, false
+}
+
+NPC_Profile :: struct {
+	is_female:     bool,
+	is_essential:  bool,
+	level:         i32,
+	aggression:    u8, // 0=Unaggressive, 1=Aggressive, 2=VeryAggressive, 3=Frenzied
+	confidence:    u8,
+	outfit_id:     u32,
+	race_id:       u32,
+	weapon_id:     u32,
+	faction_count: i32,
+	factions:      [8]u32,
+	package_count: i32,
+	packages:      [4]u32,
+}
+
+// Decodes NPC_ ACBS, AIDT, DOFT (outfit), RNAM (race), SNAM (factions), PKID (packages), and CNTO weapon.
+esm_decode_npc_profile :: proc(store: ^Form_Store, rec: Form_Record, scratch: ^[dynamic]u8) -> (np: NPC_Profile, ok: bool) {
+	if rec.kind != TAG_NPC {return {}, false}
+	np.level = 1
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		switch tag {
+		case TAG_ACBS:
+			if len(sdata) >= 16 {
+				fl := get_u32le(sdata, 0)
+				np.is_female = (fl & 0x0000_0001) != 0
+				np.is_essential = (fl & 0x0000_0002) != 0
+				lv16, _ := endian.get_u16(sdata[12:14], .Little)
+				if lv16 > 0 && lv16 < 500 {np.level = i32(lv16)}
+				ok = true
+			}
+		case TAG_AIDT:
+			if len(sdata) >= 4 {
+				np.aggression = sdata[0]
+				np.confidence = sdata[1]
+				ok = true
+			}
+		case TAG_DOFT:
+			if len(sdata) >= 4 {np.outfit_id = get_u32le(sdata, 0)}
+		case TAG_RNAM:
+			if len(sdata) >= 4 {np.race_id = get_u32le(sdata, 0)}
+		case TAG_SNAM:
+			if len(sdata) >= 4 && int(np.faction_count) < len(np.factions) {
+				np.factions[np.faction_count] = get_u32le(sdata, 0)
+				np.faction_count += 1
+			}
+		case TAG_PKID:
+			if len(sdata) >= 4 && int(np.package_count) < len(np.packages) {
+				np.packages[np.package_count] = get_u32le(sdata, 0)
+				np.package_count += 1
+			}
+		case TAG_CNTO:
+			if len(sdata) >= 4 && np.weapon_id == 0 {
+				iid := get_u32le(sdata, 0)
+				if irec, iok := esm_find_by_id(store, iid); iok && irec.kind == TAG_WEAP {
+					np.weapon_id = iid
+				}
+			}
+		}
+	}
+	return np, ok
+}
+
+// Decodes OTFT.INAM list of ARMO FormIDs for an NPC outfit.
+esm_decode_outfit_armors :: proc(
+	store: ^Form_Store,
+	otft_id: u32,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (armors: []u32, ok: bool) {
+	if otft_id == 0 {return nil, false}
+	rec, rok := esm_find_by_id(store, otft_id)
+	if !rok || rec.kind != TAG_OTFT {return nil, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	out := make([dynamic]u32, 0, 8, allocator)
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_INAM {
+			n := len(sdata) / 4
+			for i in 0 ..< n {
+				fid := get_u32le(sdata, i * 4)
+				if fid != 0 {append(&out, fid)}
+			}
+		}
+	}
+	return out[:], len(out) > 0
+}
+
+Faction_Relation :: struct {
+	faction_id:      u32,
+	modifier:        i32,
+	combat_reaction: u32, // 0=Neutral, 1=Enemy, 2=Ally, 3=Friend
+}
+
+// Decodes FACT.XNAM inter-faction combat reactions.
+esm_decode_faction_relations :: proc(
+	store: ^Form_Store,
+	fact_id: u32,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (rels: []Faction_Relation, ok: bool) {
+	if fact_id == 0 {return nil, false}
+	rec, rok := esm_find_by_id(store, fact_id)
+	if !rok || rec.kind != TAG_FACT {return nil, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	out := make([dynamic]Faction_Relation, 0, 8, allocator)
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_XNAM && len(sdata) >= 12 {
+			append(&out, Faction_Relation{
+				faction_id      = get_u32le(sdata, 0),
+				modifier        = get_i32le(sdata, 4),
+				combat_reaction = get_u32le(sdata, 8),
+			})
+		}
+	}
+	return out[:], len(out) > 0
+}
+
+// Decodes an audio path hint from a SNDR record's ANAM subrecord (e.g. sound/fx/wpn/...).
+esm_decode_sndr_path :: proc(
+	store: ^Form_Store,
+	sndr_id: u32,
+	scratch: ^[dynamic]u8,
+	allocator := context.allocator,
+) -> (path: string, ok: bool) {
+	if sndr_id == 0 {return "", false}
+	rec, rok := esm_find_by_id(store, sndr_id)
+	if !rok || rec.kind != TAG_SNDR {return "", false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		if tag == TAG_ANAM && len(sdata) >= 4 {
+			s := cstr_slice(sdata)
+			if s != "" {
+				norm := normalize_path(s, allocator)
+				if !strings.has_prefix(norm, "sound/") {
+					pref := strings.concatenate({"sound/", norm}, allocator)
+					delete(norm, allocator)
+					return pref, true
+				}
+				return norm, true
+			}
+		}
+	}
+	return "", false
 }

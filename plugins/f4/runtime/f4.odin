@@ -67,6 +67,8 @@ F4_Cache :: struct {
 	active_cells:        [dynamic]u32,
 	active_cell_set:     map[u32]bool,
 	loaded_land_cells:   map[u32]bool,
+	active_navms:        [dynamic]port.NavMesh_Data,
+	navms_loaded_for:    u32,
 	cell_ents:           map[u32][dynamic]core.Entity,
 	cell_colliders:      map[u32]i32,
 	lod_ents:            [dynamic]core.Entity,
@@ -95,6 +97,25 @@ F4_Cache :: struct {
 	player_visual_ents:  [dynamic]core.Entity,
 	weapon_ents:         [dynamic]core.Entity,
 	player_skins:        [dynamic]F4_Player_Skin_Entry,
+	npc_skins:           [dynamic]F4_NPC_Skin_Entry,
+	npc_visuals:         map[core.Entity][dynamic]core.Entity,
+	npc_weapons:         map[core.Entity][dynamic]core.Entity,
+	projectiles:         [dynamic]F4_Projectile,
+	weapon_rt:           F4_Weapon_Runtime,
+	vats:                F4_Vats_State,
+	stealth_state:       i32, // 0=HIDDEN, 1=CAUTION, 2=DANGER
+	last_player_shot_s:  f32,
+	player_crouching:    bool,
+	player_sprinting:    bool,
+	player_aiming:       bool,
+	player_grounded:     bool,
+	player_cam_pos:      [3]f32,
+	player_cam_pitch:    f32,
+	fire_cooldown:       f32,
+	reload_anim:         f32,
+	bash_anim:           f32,
+	hit_react_anim:      f32,
+	footstep_accum:      f32,
 	skeleton:            port.NIF_Skeleton,
 	skeleton_loaded:     bool,
 	weapon_bone_idx:     i32,
@@ -106,6 +127,10 @@ F4_Cache :: struct {
 	anim_wpn_idle:       port.HKX_Animation,
 	anim_wpn_walk:       port.HKX_Animation,
 	anim_wpn_run:        port.HKX_Animation,
+	anim_sneak_idle:     port.HKX_Animation,
+	anim_sneak_walk:     port.HKX_Animation,
+	anim_sprint:         port.HKX_Animation,
+	anim_jump:           port.HKX_Animation,
 	equipped_weapon_id:   u32,
 	equipped_weapon_name: string,
 	weapon_drawn:         bool,
@@ -128,8 +153,19 @@ F4_Cache :: struct {
 	terrain_mat:    base.Asset_Id,
 	npc_mat:        base.Asset_Id,
 	water_mat:      base.Asset_Id,
+	proj_mat:       base.Asset_Id,
+	laser_mat:      base.Asset_Id,
+	grenade_mat:    base.Asset_Id,
 	sound_ui:              mixer.Sound,
 	sound_fire:            mixer.Sound,
+	sound_fire_pistol:     mixer.Sound,
+	sound_fire_rifle:      mixer.Sound,
+	sound_fire_laser:      mixer.Sound,
+	sound_reload:          mixer.Sound,
+	sound_impact:          mixer.Sound,
+	sound_explosion:       mixer.Sound,
+	sound_footstep:        mixer.Sound,
+	sound_melee:           mixer.Sound,
 	sound_intro:           mixer.Sound,
 	sound_main_theme:      mixer.Sound,
 	sound_radio_dcr:       mixer.Sound,
@@ -150,6 +186,14 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.active_cells)
 	delete(cache.active_cell_set)
 	delete(cache.loaded_land_cells)
+	for &nm in cache.active_navms {port.navmesh_destroy(&nm)}
+	delete(cache.active_navms)
+	delete(cache.projectiles)
+	f4_npc_skins_free(cache)
+	for _, ents in cache.npc_visuals {delete(ents)}
+	delete(cache.npc_visuals)
+	for _, ents in cache.npc_weapons {delete(ents)}
+	delete(cache.npc_weapons)
 	for _, ents in cache.cell_ents {delete(ents)}
 	delete(cache.cell_ents)
 	delete(cache.cell_colliders)
@@ -184,6 +228,10 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	port.hkx_animation_destroy(&cache.anim_wpn_idle)
 	port.hkx_animation_destroy(&cache.anim_wpn_walk)
 	port.hkx_animation_destroy(&cache.anim_wpn_run)
+	port.hkx_animation_destroy(&cache.anim_sneak_idle)
+	port.hkx_animation_destroy(&cache.anim_sneak_walk)
+	port.hkx_animation_destroy(&cache.anim_sprint)
+	port.hkx_animation_destroy(&cache.anim_jump)
 	for sp in cache.save_paths {delete(sp)}
 	port.bk2_player_close(&cache.bk2_player)
 	cache.bk2_active_kind = 0
