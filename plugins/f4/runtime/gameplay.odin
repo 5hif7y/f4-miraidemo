@@ -84,6 +84,8 @@ F4_Ref_Tag :: struct {
 	xtel_rot:     [3]f32,
 	is_container: bool,
 	is_pickup:    bool,
+	is_terminal:  bool,
+	lock_level:   u8,
 }
 
 F4_Inventory_Item :: struct {
@@ -103,13 +105,24 @@ F4_Inventory :: struct {
 @(storage,life="transient",shared)
 F4_HUD :: struct {
 	health_pct:        f32,
+	rad_pct:           f32,
 	ap_pct:            f32,
 	crit_pct:          f32,
 	ammo:              i32,
 	hide_hud:          bool,
 	pipboy_open:       bool,
 	vats_active:       bool,
+	enemy_visible:     bool,
+	enemy_hp_pct:      f32,
+	ql_visible:        bool,
 	npc_count:         i32,
+	enemy_name:        [64]u8  `mirai:"text"`,
+	ql_title:          [64]u8  `mirai:"text"`,
+	ql_item0:          [64]u8  `mirai:"text"`,
+	ql_item1:          [64]u8  `mirai:"text"`,
+	ql_item2:          [64]u8  `mirai:"text"`,
+	ql_item3:          [64]u8  `mirai:"text"`,
+	subtitle:          [128]u8 `mirai:"text"`,
 	ammo_text:         [32]u8  `mirai:"text"`,
 	stealth_text:      [32]u8  `mirai:"text"`,
 	vats_text:         [96]u8  `mirai:"text"`,
@@ -120,25 +133,28 @@ F4_HUD :: struct {
 	inventory_summary: [128]u8 `mirai:"text"`,
 }
 
-// Frame-to-fixed bridge for game actions (Fire, Reload, Interact, PipBoy, Vats, Combat).
+// Frame-to-fixed bridge for game actions (Fire, Reload, Interact, PipBoy, Vats, Combat, Modals).
 @(storage,life="transient",shared)
 F4_Action_Queue :: struct {
-	fire:           bool,
-	fire_held:      bool,
-	aim_held:       bool,
-	sprint_held:    bool,
-	reload:         bool,
-	interact:       bool,
-	pipboy:         bool,
-	vats:           bool,
-	camera_toggle:  bool,
-	jump:           bool,
-	crouch:         bool,
-	bash:           bool,
-	grenade:        bool,
-	vats_next_part: bool,
-	vats_exec:      bool,
-	vats_crit:      bool,
+	fire:            bool,
+	fire_held:       bool,
+	aim_held:        bool,
+	sprint_held:     bool,
+	reload:          bool,
+	interact:        bool,
+	pipboy:          bool,
+	vats:            bool,
+	camera_toggle:   bool,
+	jump:            bool,
+	crouch:          bool,
+	bash:            bool,
+	grenade:         bool,
+	vats_next_part:  bool,
+	vats_exec:       bool,
+	vats_crit:       bool,
+	open_wait:       bool,
+	open_favorites:  bool,
+	open_perk_chart: bool,
 }
 
 @(private="file")
@@ -303,6 +319,7 @@ f4_gameplay_tick :: proc(
 	actions: ^F4_Action_Queue,
 	menu: core.Ref(F4_Menu),
 	pipboy: core.Ref(F4_PipBoy),
+	modal: ^F4_Modal,
 	hud: ^F4_HUD,
 	m: ^mixer.Mixer,
 	time: core.Time,
@@ -318,9 +335,9 @@ f4_gameplay_tick :: proc(
 
 	dt := f32(time.dt)
 
-	// While Main Menu, Pause Menu, or Pip-Boy is open, freeze gameplay simulation
+	// While Main Menu, Pause Menu, Pip-Boy, or an in-game modal is open, freeze gameplay simulation
 	// (world streaming in f4_bootstrap continues so the Commonwealth loads live behind the Main Menu).
-	ui_open := (menu.ptr != nil && menu.ptr.open) || (pipboy.ptr != nil && pipboy.ptr.open)
+	ui_open := (menu.ptr != nil && menu.ptr.open) || (pipboy.ptr != nil && pipboy.ptr.open) || (modal != nil && modal.open)
 	if ui_open {
 		if actions != nil {actions^ = {}}
 		if cache.in_frontend && cameras != nil {
@@ -681,18 +698,41 @@ f4_gameplay_tick :: proc(
 			break
 		}
 
-		// Hover interact prompt via physics raycast
+		// Hover interact prompt, Enemy HP bar & HUDQuickContainer Quick-Loot preview
 		prompt := ""
+		enemy_vis := false
+		ql_vis := false
+		hover_cont_ref := u32(0)
+		hover_cont_base := u32(0)
+		hover_cont_lbl := ""
 		if physics.ptr != nil {
+			// Long-range raycast for Enemy HP bar (up to 35m)
+			if ehit, ehok := phys.raycast(physics, eye, dir, 35.0, ignore = pe); ehok {
+				if npc, nok := core.get(npcs, ehit.entity); nok && npc.alive && hud != nil {
+					enemy_vis = true
+					hostile_tag := npc.is_hostile ? "[HOSTILE] " : ""
+					base.text_set(hud.enemy_name[:], fmt.tprintf("%s%s  (LV %d)", hostile_tag, base.text_get(npc.name[:]), npc.level))
+					hud.enemy_hp_pct = npc.max_health > 0 ? clamp(npc.health / npc.max_health, 0, 1) : 0
+				}
+			}
+			// Interact-range raycast for prompts & Quick-Loot
 			if hit, hok := phys.raycast(physics, eye, dir, PLAYER_INTERACT_DIST, ignore = pe); hok {
 				if tag, tok := core.get(ref_tags, hit.entity); tok {
 					lbl := base.text_get(tag.label[:])
+					locked := tag.lock_level > 0 && !cache.unlocked_refs[tag.form_id]
 					if lbl != "" {
-						if tag.has_xtel {
+						if locked {
+							prompt = fmt.tprintf("[E] Pick Lock (%s)", lbl)
+						} else if tag.is_terminal {
+							prompt = fmt.tprintf("[E] Use Terminal (%s)", lbl)
+						} else if tag.has_xtel {
 							verb := cache.in_interior ? "Exit" : "Enter"
 							prompt = fmt.tprintf("[E] %s %s", verb, lbl)
 						} else if tag.is_container {
-							prompt = fmt.tprintf("[E] Loot %s", lbl)
+							prompt = fmt.tprintf("[E] Take All / [R] Transfer %s", lbl)
+							hover_cont_ref = tag.form_id
+							hover_cont_base = tag.base_id
+							hover_cont_lbl = lbl
 						} else if tag.is_pickup {
 							prompt = fmt.tprintf("[E] Take %s", lbl)
 						} else {
@@ -703,16 +743,63 @@ f4_gameplay_tick :: proc(
 					if npc.alive {
 						prompt = fmt.tprintf("[E] Talk to %s", base.text_get(npc.name[:]))
 					} else {
-						prompt = fmt.tprintf("[E] Loot %s", base.text_get(npc.name[:]))
+						nm := base.text_get(npc.name[:])
+						prompt = fmt.tprintf("[E] Loot / [R] Transfer %s", nm)
+						hover_cont_ref = npc.form_id
+						hover_cont_base = npc.base_id
+						hover_cont_lbl = nm
 					}
 				}
 			}
 		}
+		if hud != nil {
+			hud.enemy_visible = enemy_vis
+			if hover_cont_ref != 0 {
+				if items := modal_get_or_populate_container(cache, hover_cont_ref, hover_cont_base); items != nil {
+					ql_vis = true
+					base.text_set(hud.ql_title[:], strings.to_upper(hover_cont_lbl, context.temp_allocator))
+					qslots := [4]^[64]u8{&hud.ql_item0, &hud.ql_item1, &hud.ql_item2, &hud.ql_item3}
+					for qi in 0 ..< 4 {
+						if qi < len(items^) {
+							base.text_set(qslots[qi][:], fmt.tprintf("  %s (x%d)", items^[qi].name, items^[qi].count))
+						} else if qi == 0 && len(items^) == 0 {
+							base.text_set(qslots[qi][:], "  (Empty)")
+						} else {
+							base.text_set(qslots[qi][:], "")
+						}
+					}
+				}
+			}
+			hud.ql_visible = ql_vis
+		}
 
-		// Interact action (E): DOOR XTEL teleportation or Papyrus VM script activation
+		// [R] while looking at a container/corpse opens full double-column ContainerMenu Transfer
+		if act.reload && hover_cont_ref != 0 && modal != nil {
+			modal_open_container(cache, modal, hover_cont_ref, hover_cont_base, hover_cont_lbl, is_barter = false)
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+			act.reload = false
+		}
+
+		// Interact action (E): Lockpick, Terminal, XTEL Door, Pickup, Quick-Loot, Dialogue, or Papyrus VM
 		if act.interact && physics.ptr != nil {
 			if hit, hok := phys.raycast(physics, eye, dir, PLAYER_INTERACT_DIST, ignore = pe); hok {
 				if tag := core.edit(ref_tags, hit.entity); tag != nil {
+					lbl := base.text_get(tag.label[:])
+					locked := tag.lock_level > 0 && !cache.unlocked_refs[tag.form_id]
+					if locked && modal != nil {
+						if tag.is_terminal {
+							modal_open_terminal(cache, modal, tag.form_id, tag.base_id, tag.lock_level)
+						} else {
+							modal_open_lockpick(cache, modal, tag.form_id, tag.lock_level, lbl)
+						}
+						if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+						continue
+					}
+					if tag.is_terminal && modal != nil {
+						modal_open_terminal(cache, modal, tag.form_id, tag.base_id, 0)
+						if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+						continue
+					}
 					if tag.has_xtel && tag.xtel_door_id != 0 {
 						if dest_cell, dest_world, dok := port.esm_find_ref_cell(&cache.esm, tag.xtel_door_id); dok {
 							cache.pending_teleport = true
@@ -721,7 +808,7 @@ f4_gameplay_tick :: proc(
 							cache.tp_pos_fo4 = tag.xtel_pos
 							cache.tp_yaw = -tag.xtel_rot.z
 							delete(cache.tp_label)
-							dest_lbl := base.text_get(tag.label[:])
+							dest_lbl := lbl
 							if crec, crok := port.esm_find_by_id(&cache.esm, dest_cell); crok {
 								dest_lbl = resolve_record_name(cache, crec)
 							}
@@ -736,7 +823,6 @@ f4_gameplay_tick :: proc(
 						}
 					}
 					if tag.is_pickup {
-						lbl := base.text_get(tag.label[:])
 						if rpg_add_item(cache, tag.base_id, 1) {
 							core.commands_destroy(commands, hit.entity)
 							if hud != nil {base.text_set(hud.notification[:], fmt.tprintf("Took %s", lbl))}
@@ -745,9 +831,18 @@ f4_gameplay_tick :: proc(
 						}
 					}
 					if tag.is_container {
-						lbl := base.text_get(tag.label[:])
-						msg := rpg_loot_container(cache, tag.form_id, tag.base_id, lbl)
-						if hud != nil {base.text_set(hud.notification[:], msg)}
+						if items := modal_get_or_populate_container(cache, tag.form_id, tag.base_id); items != nil {
+							taken := 0
+							for it in items^ {
+								if rpg_add_item(cache, it.form_id, it.count, false) {taken += 1}
+								delete(it.name)
+							}
+							clear(items)
+							if hud != nil {
+								msg := taken > 0 ? fmt.tprintf("Looted %s (+%d items)", lbl, taken) : fmt.tprintf("%s (Empty)", lbl)
+								base.text_set(hud.notification[:], msg)
+							}
+						}
 						if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
 						continue
 					}
@@ -758,20 +853,29 @@ f4_gameplay_tick :: proc(
 						_, _ = port.pex_vm_call(&cache.vm, sname, "OnActivate", tag.form_id)
 					}
 					if hud != nil {
-						base.text_set(hud.notification[:], fmt.tprintf("Activated %s", base.text_get(tag.label[:])))
+						base.text_set(hud.notification[:], fmt.tprintf("Activated %s", lbl))
 					}
 					if m != nil && cache.sound_ui != {} {
 						mixer.voice_play(m, cache.sound_ui)
 					}
 				} else if npc, nok := core.get(npcs, hit.entity); nok {
 					p.interacted_count += 1
-					if npc.alive {
-						if hud != nil {
-							base.text_set(hud.notification[:], fmt.tprintf("%s: Watch yourself out here.", base.text_get(npc.name[:])))
+					nm := base.text_get(npc.name[:])
+					if npc.alive && !npc.is_hostile && modal != nil {
+						modal_open_dialogue(cache, modal, npc.form_id, npc.base_id, nm)
+					} else if !npc.alive {
+						if items := modal_get_or_populate_container(cache, npc.form_id, npc.base_id); items != nil {
+							taken := 0
+							for it in items^ {
+								if rpg_add_item(cache, it.form_id, it.count, false) {taken += 1}
+								delete(it.name)
+							}
+							clear(items)
+							if hud != nil {
+								msg := taken > 0 ? fmt.tprintf("Looted %s (+%d items)", nm, taken) : fmt.tprintf("%s (Empty)", nm)
+								base.text_set(hud.notification[:], msg)
+							}
 						}
-					} else {
-						msg := rpg_loot_container(cache, npc.form_id, npc.base_id, base.text_get(npc.name[:]))
-						if hud != nil {base.text_set(hud.notification[:], msg)}
 					}
 					if m != nil && cache.sound_ui != {} {
 						mixer.voice_play(m, cache.sound_ui)
@@ -872,9 +976,10 @@ f4_gameplay_tick :: proc(
 			port.pex_vm_clear_events(&cache.vm)
 		}
 
-		// Update HUD state (HP, AP, Crit, Ammo+Reserve, Stealth, V.A.T.S. body-part readout)
+		// Update HUD state (HP, Rads, AP, Crit, Ammo+Reserve, Stealth, V.A.T.S. body-part readout)
 		if hud != nil {
 			hud.health_pct = p.max_health > 0 ? p.health / p.max_health : 0
+			hud.rad_pct = cache.rpg.initialized ? clamp(rpg_av_max(&cache.rpg, .Rads) / 1000.0, 0, 1) : 0
 			hud.ap_pct = p.max_ap > 0 ? p.ap / p.max_ap : 0
 			hud.crit_pct = clamp(cache.vats.crit_meter, 0.0, 1.0)
 			hud.ammo = p.ammo

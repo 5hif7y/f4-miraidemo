@@ -170,8 +170,18 @@
                         {"name": "st_loc", "kind": "Text", "style": "pb_line", "text": "LOCATION: {F4_PipBoy.loc_text}"},
                         {"name": "st_time", "kind": "Text", "style": "pb_line", "text": "TIME: {F4_PipBoy.time_text}"},
                         {"name": "st_special", "kind": "Text", "style": "pb_bright", "text": "{F4_PipBoy.special_text}"},
+                        {"name": "st_limbs", "kind": "Text", "style": "pb_line", "text": "{F4_PipBoy.limbs_text}"},
+                        {"name": "st_perks", "kind": "Text", "style": "pb_dim", "text": "{F4_PipBoy.perks_text}"},
                         {"name": "st_gear", "kind": "Text", "style": "pb_dim", "text": "EQUIPPED: {F4_PipBoy.gear_summary}"},
-                        {"name": "st_btn_stim", "kind": "Button", "style": "pb_btn", "text": "[USE] STIMPAK (+35 HP)", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "UseStimpak"}}
+                        {
+                          "name": "st_actions",
+                          "kind": "Box",
+                          "style": "pb_tabs",
+                          "children": [
+                            {"name": "st_btn_stim", "kind": "Button", "style": "pb_btn", "text": "[USE] STIMPAK", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "UseStimpak"}},
+                            {"name": "st_btn_perks", "kind": "Button", "style": "pb_btn", "text": "[L] PERK CHART", "set": {"F4_PipBoy.action": "OpenPerkChart"}}
+                          ]
+                        }
                       ]
                     },
                     {
@@ -194,6 +204,7 @@
                             {"name": "flt_arm", "kind": "Button", "style": "pb_tab", "text": "ARMO", "set": {"F4_PipBoy.action": "InvFilterArmo"}},
                             {"name": "flt_aid", "kind": "Button", "style": "pb_tab", "text": "AID", "set": {"F4_PipBoy.action": "InvFilterAid"}},
                             {"name": "flt_msc", "kind": "Button", "style": "pb_tab", "text": "MISC", "set": {"F4_PipBoy.action": "InvFilterMisc"}},
+                            {"name": "flt_amo", "kind": "Button", "style": "pb_tab", "text": "AMMO", "set": {"F4_PipBoy.action": "InvFilterAmmo"}},
                             {"name": "pg_prev", "kind": "Button", "style": "pb_tab", "text": "<", "set": {"F4_PipBoy.action": "InvPrevPage"}},
                             {"name": "pg_next", "kind": "Button", "style": "pb_tab", "text": ">", "set": {"F4_PipBoy.action": "InvNextPage"}}
                           ]
@@ -233,6 +244,9 @@
                         {"name": "mp_cell", "kind": "Text", "style": "pb_line", "text": "{F4_PipBoy.cell_text}"},
                         {"name": "mp_corvega", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] CORVEGA ASSEMBLY PLANT (SAVE 5)", "flags": ["Focus_First"], "set": {"F4_PipBoy.action": "TravelCorvega"}},
                         {"name": "mp_sanc", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] SANCTUARY HILLS", "set": {"F4_PipBoy.action": "TravelSanctuary"}},
+                        {"name": "mp_rr", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] RED ROCKET TRUCK STOP", "set": {"F4_PipBoy.action": "TravelRedRocket"}},
+                        {"name": "mp_concord", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] CONCORD", "set": {"F4_PipBoy.action": "TravelConcord"}},
+                        {"name": "mp_dc", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] DIAMOND CITY", "set": {"F4_PipBoy.action": "TravelDiamondCity"}},
                         {"name": "mp_v111", "kind": "Button", "style": "pb_btn", "text": "[FAST TRAVEL] VAULT 111 EXTERIOR", "set": {"F4_PipBoy.action": "TravelVault111"}}
                       ]
                     },

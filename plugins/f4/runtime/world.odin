@@ -134,6 +134,11 @@ f4_clear_world_state :: proc(cache: ^F4_Cache, commands: core.Commands, players:
 	clear(&cache.active_navms)
 	cache.navms_loaded_for = 0
 	cache.vats = {}
+	for _, list in cache.container_loot {
+		for it in list {delete(it.name)}
+		delete(list)
+	}
+	clear(&cache.container_loot)
 	clear(&cache.active_cells)
 	clear(&cache.active_cell_set)
 	clear(&cache.loaded_land_cells)
@@ -1367,6 +1372,15 @@ ensure_default_scene_rig :: proc(
 				input = .Modal,
 			})
 		}
+		if im_id, iok := base.asset_id_parse(F4_INGAME_UI_HEX); iok {
+			e_im := core.commands_create(commands)
+			core.commands_add(commands, e_im, core.Transient{})
+			core.commands_add(commands, e_im, gui.UI_Screen{
+				asset = im_id,
+				order = 15,
+				input = .Modal,
+			})
+		}
 		if menu_id, mok := base.asset_id_parse(F4_MENU_UI_HEX); mok {
 			e_menu := core.commands_create(commands)
 			core.commands_add(commands, e_menu, core.Transient{})
@@ -1895,7 +1909,7 @@ f4_world_tick :: proc(
 		norm := port.normalize_path(base_rec.model_path, context.temp_allocator)
 		if !strings.has_prefix(norm, "meshes/") {norm = fmt.tprintf("meshes/%s", norm)}
 		is_pickup := base_rec.kind == port.TAG_WEAP || base_rec.kind == port.TAG_ARMO || base_rec.kind == port.TAG_ALCH || base_rec.kind == port.TAG_AMMO || base_rec.kind == port.TAG_MISC
-		is_interactable := base_rec.kind == port.TAG_DOOR || base_rec.kind == port.TAG_CONT || base_rec.kind == port.TAG_ACTI || is_pickup
+		is_interactable := base_rec.kind == port.TAG_DOOR || base_rec.kind == port.TAG_CONT || base_rec.kind == port.TAG_ACTI || base_rec.kind == port.TAG_TERM || is_pickup
 		if (is_interactable || wants_mesh_collider(norm)) && cache.colliders_built < MAX_MESH_COLLIDERS {
 			core.commands_add(commands, e, phys.collider_mesh())
 			cache.colliders_built += 1
@@ -1911,6 +1925,8 @@ f4_world_tick :: proc(
 				xtel_rot     = ref.xtel_rot,
 				is_container = base_rec.kind == port.TAG_CONT,
 				is_pickup    = is_pickup,
+				is_terminal  = base_rec.kind == port.TAG_TERM,
+				lock_level   = ref.lock_level,
 			}
 			lbl := base_rec.edid
 			if base_rec.full_id != 0 {

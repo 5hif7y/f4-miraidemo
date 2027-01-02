@@ -41,6 +41,29 @@
       "font": "semibold",
       "color": "pip_green"
     },
+    "f4_enemy_bar": {
+      "width": 240,
+      "height": 10,
+      "fill": "#ff3b30eb",
+      "track": "#220606b8",
+      "stroke": "#ff6a60d0",
+      "border": 1
+    },
+    "f4_rad_bar": {
+      "width": 220,
+      "height": 5,
+      "fill": "#ff3828eb",
+      "track": "#00000000"
+    },
+    "f4_quickloot": {
+      "width": 270,
+      "padding": [12, 10],
+      "fill": "#04160ad8",
+      "stroke": "pip_stroke",
+      "border": 2,
+      "direction": "column",
+      "gap": 4
+    },
     "f4_tick_v": {
       "width": 2,
       "height": 18,
@@ -90,13 +113,41 @@
           "float": {"to": "Safe", "anchor": "Top_Center", "pivot": "Top_Center", "offset": [0, 16]}
         },
         {
+          "name": "enemy_panel",
+          "kind": "Box",
+          "direction": "column",
+          "align_x": "center",
+          "gap": 3,
+          "bind_visible": "F4_HUD.enemy_visible",
+          "float": {"to": "Safe", "anchor": "Top_Center", "pivot": "Top_Center", "offset": [0, 42]},
+          "children": [
+            {"name": "enemy_name", "kind": "Text", "style": "f4_label", "text": "{F4_HUD.enemy_name}"},
+            {"name": "enemy_hp", "kind": "Progress", "style": "f4_enemy_bar", "bind_value": "F4_HUD.enemy_hp_pct"}
+          ]
+        },
+        {
+          "name": "quickloot_panel",
+          "kind": "Box",
+          "style": "f4_quickloot",
+          "bind_visible": "F4_HUD.ql_visible",
+          "float": {"to": "Safe", "anchor": "Center_Right", "pivot": "Center_Right", "offset": [-90, 20]},
+          "children": [
+            {"name": "ql_title", "kind": "Text", "style": "f4_label", "text": "{F4_HUD.ql_title}"},
+            {"name": "ql_i0", "kind": "Text", "style": "f4_small", "text": "{F4_HUD.ql_item0}"},
+            {"name": "ql_i1", "kind": "Text", "style": "f4_small", "text": "{F4_HUD.ql_item1}"},
+            {"name": "ql_i2", "kind": "Text", "style": "f4_small", "text": "{F4_HUD.ql_item2}"},
+            {"name": "ql_i3", "kind": "Text", "style": "f4_small", "text": "{F4_HUD.ql_item3}"},
+            {"name": "ql_hint", "kind": "Text", "style": "f4_small", "text": "[E] TAKE ALL   [R] TRANSFER"}
+          ]
+        },
+        {
           "name": "vats_panel",
           "kind": "Box",
           "direction": "column",
           "align_x": "center",
           "gap": 4,
           "bind_visible": "F4_HUD.vats_active",
-          "float": {"to": "Safe", "anchor": "Top_Center", "pivot": "Top_Center", "offset": [0, 44]},
+          "float": {"to": "Safe", "anchor": "Top_Center", "pivot": "Top_Center", "offset": [0, 82]},
           "children": [
             {"name": "vats_badge", "kind": "Text", "style": "f4_vats_badge", "text": "{F4_HUD.vats_text}"},
             {"name": "crit_bar", "kind": "Progress", "style": "f4_bar", "bind_value": "F4_HUD.crit_pct"}
@@ -105,14 +156,29 @@
         {
           "name": "hp_panel",
           "kind": "Box",
-          "direction": "row",
-          "align_y": "center",
-          "gap": 8,
+          "direction": "column",
+          "gap": 2,
           "float": {"to": "Safe", "anchor": "Bottom_Left", "pivot": "Bottom_Left", "offset": [28, -24]},
           "children": [
-            {"kind": "Text", "style": "f4_label", "text": "HP"},
-            {"name": "hp_bar", "kind": "Progress", "style": "f4_bar", "bind_value": "F4_HUD.health_pct"}
+            {"name": "rad_bar", "kind": "Progress", "style": "f4_rad_bar", "bind_value": "F4_HUD.rad_pct"},
+            {
+              "kind": "Box",
+              "direction": "row",
+              "align_y": "center",
+              "gap": 8,
+              "children": [
+                {"kind": "Text", "style": "f4_label", "text": "HP"},
+                {"name": "hp_bar", "kind": "Progress", "style": "f4_bar", "bind_value": "F4_HUD.health_pct"}
+              ]
+            }
           ]
+        },
+        {
+          "name": "subtitle_text",
+          "kind": "Text",
+          "style": "f4_label",
+          "text": "{F4_HUD.subtitle}",
+          "float": {"to": "Safe", "anchor": "Bottom_Center", "pivot": "Bottom_Center", "offset": [0, -82]}
         },
         {
           "name": "compass_panel",

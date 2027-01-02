@@ -38,6 +38,10 @@ F4_Cache :: struct {
 	has_fos:       bool,
 	fos:           port.FOS_Save,
 	rpg:           F4_RPG_State,
+	modal_state:   F4_Modal_State,
+	container_loot: map[u32][dynamic]F4_Inv_Entry,
+	unlocked_refs: map[u32]bool,
+	bobby_pins:    i32,
 	// World streaming & GPU asset caches
 	world_ready:         bool,
 	in_frontend:         bool,
@@ -243,6 +247,13 @@ f4_cache_free :: proc(cache: ^F4_Cache) {
 	delete(cache.mesh_ids)
 	port.fos_destroy(&cache.fos)
 	rpg_destroy(&cache.rpg)
+	modal_state_free(&cache.modal_state)
+	for _, list in cache.container_loot {
+		for it in list {delete(it.name)}
+		delete(list)
+	}
+	delete(cache.container_loot)
+	delete(cache.unlocked_refs)
 	port.pex_vm_destroy(&cache.vm)
 	port.esm_destroy(&cache.esm)
 	port.strings_destroy(&cache.strings)

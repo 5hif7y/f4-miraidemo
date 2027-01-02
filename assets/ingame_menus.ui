@@ -1,0 +1,381 @@
+{
+  "version": 1,
+  "id": "f4000000000000000000000000000004",
+  "tokens": {
+    "pip_green": "#18ff76f5",
+    "pip_bright": "#8cffbaff",
+    "pip_dim": "#18ff769c",
+    "pip_stroke": "#18ff76d8",
+    "pip_bg": "#041409f0",
+    "pip_ink": "#021006ff",
+    "scrim": "#010603b0"
+  },
+  "styles": {
+    "im_scrim": {
+      "width": "100%",
+      "height": "100%",
+      "fill": "scrim",
+      "backdrop_blur": 6,
+      "align_x": "center",
+      "align_y": "center"
+    },
+    "im_panel": {
+      "width": 780,
+      "fill": "pip_bg",
+      "stroke": "pip_stroke",
+      "border": 2,
+      "radius": 6,
+      "padding": [20, 16],
+      "direction": "column",
+      "gap": 10,
+      "program": "Ui_Phosphor",
+      "program_values": [0.24, 220, 0.16, 0.25]
+    },
+    "im_hdr": {
+      "size": 20,
+      "font": "semibold",
+      "color": "pip_green"
+    },
+    "im_sub": {
+      "size": 14,
+      "font": "semibold",
+      "color": "pip_bright"
+    },
+    "im_txt": {
+      "size": 14,
+      "color": "pip_green"
+    },
+    "im_dim": {
+      "size": 13,
+      "color": "pip_dim"
+    },
+    "im_rule": {
+      "width": "grow",
+      "height": 2,
+      "fill": "pip_stroke"
+    },
+    "im_row": {
+      "width": "grow",
+      "direction": "row",
+      "gap": 10
+    },
+    "im_col": {
+      "width": "grow",
+      "direction": "column",
+      "gap": 6
+    },
+    "im_btn": {
+      "width": "grow",
+      "height": 34,
+      "padding": [10, 6],
+      "fill": "#082410b0",
+      "stroke": "#18ff7666",
+      "border": 1,
+      "size": 14,
+      "font": "semibold",
+      "color": "pip_green",
+      "text_x": "start",
+      "text_y": "center",
+      "hover": {
+        "fill": "pip_green",
+        "color": "pip_ink"
+      },
+      "focus": {
+        "extends": "hover"
+      }
+    },
+    "im_btn_c": {
+      "width": "grow",
+      "height": 34,
+      "padding": [10, 6],
+      "fill": "#082410b0",
+      "stroke": "#18ff7666",
+      "border": 1,
+      "size": 14,
+      "font": "semibold",
+      "color": "pip_green",
+      "text_x": "center",
+      "text_y": "center",
+      "hover": {
+        "fill": "pip_green",
+        "color": "pip_ink"
+      },
+      "focus": {
+        "extends": "hover"
+      }
+    },
+    "im_bar": {
+      "width": "grow",
+      "height": 14,
+      "fill": "pip_green",
+      "track": "#061a0cc0",
+      "stroke": "pip_stroke",
+      "border": 1
+    }
+  },
+  "nodes": [
+    {
+      "name": "modal_root",
+      "kind": "Box",
+      "style": "im_scrim",
+      "bind_visible": "F4_Modal.open",
+      "children": [
+        {
+          "name": "modal_panel",
+          "kind": "Box",
+          "style": "im_panel",
+          "children": [
+            {"name": "m_title", "kind": "Text", "style": "im_hdr", "text": "{F4_Modal.title}"},
+            {"name": "m_sub", "kind": "Text", "style": "im_sub", "text": "{F4_Modal.subtitle}"},
+            {"name": "m_rule_top", "kind": "Box", "style": "im_rule"},
+            {
+              "name": "m_pages",
+              "kind": "Switcher",
+              "width": "grow",
+              "bind_value": "F4_Modal.kind",
+              "children": [
+                {
+                  "name": "PAGE_NONE",
+                  "kind": "Box",
+                  "width": "grow"
+                },
+                {
+                  "name": "PAGE_CONTAINER_BARTER",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 8,
+                  "children": [
+                    {
+                      "name": "cb_cols",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {
+                          "name": "cb_left",
+                          "kind": "Box",
+                          "style": "im_col",
+                          "children": [
+                            {"name": "cbl_hdr", "kind": "Text", "style": "im_sub", "text": "{F4_Modal.left_hdr}"},
+                            {"name": "cbl_0", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.left0}", "bind_visible": "F4_Modal.left_count >= 1", "flags": ["Focus_First"], "set": {"F4_Modal.action": "Left0"}},
+                            {"name": "cbl_1", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.left1}", "bind_visible": "F4_Modal.left_count >= 2", "set": {"F4_Modal.action": "Left1"}},
+                            {"name": "cbl_2", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.left2}", "bind_visible": "F4_Modal.left_count >= 3", "set": {"F4_Modal.action": "Left2"}},
+                            {"name": "cbl_3", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.left3}", "bind_visible": "F4_Modal.left_count >= 4", "set": {"F4_Modal.action": "Left3"}},
+                            {"name": "cbl_4", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.left4}", "bind_visible": "F4_Modal.left_count >= 5", "set": {"F4_Modal.action": "Left4"}}
+                          ]
+                        },
+                        {
+                          "name": "cb_right",
+                          "kind": "Box",
+                          "style": "im_col",
+                          "children": [
+                            {"name": "cbr_hdr", "kind": "Text", "style": "im_sub", "text": "{F4_Modal.right_hdr}"},
+                            {"name": "cbr_0", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.right0}", "bind_visible": "F4_Modal.right_count >= 1", "set": {"F4_Modal.action": "Right0"}},
+                            {"name": "cbr_1", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.right1}", "bind_visible": "F4_Modal.right_count >= 2", "set": {"F4_Modal.action": "Right1"}},
+                            {"name": "cbr_2", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.right2}", "bind_visible": "F4_Modal.right_count >= 3", "set": {"F4_Modal.action": "Right2"}},
+                            {"name": "cbr_3", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.right3}", "bind_visible": "F4_Modal.right_count >= 4", "set": {"F4_Modal.action": "Right3"}},
+                            {"name": "cbr_4", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.right4}", "bind_visible": "F4_Modal.right_count >= 5", "set": {"F4_Modal.action": "Right4"}}
+                          ]
+                        }
+                      ]
+                    },
+                    {"name": "cb_takeall", "kind": "Button", "style": "im_btn_c", "text": "[TAKE ALL]", "bind_visible": "!F4_Modal.is_barter", "set": {"F4_Modal.action": "TakeAll"}}
+                  ]
+                },
+                {
+                  "name": "PAGE_DIALOGUE",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 8,
+                  "children": [
+                    {"name": "dlg_line", "kind": "Text", "style": "im_txt", "text": "{F4_Modal.body0}"},
+                    {"name": "dlg_up", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt0}", "flags": ["Focus_First"], "set": {"F4_Modal.action": "Opt0"}},
+                    {
+                      "name": "dlg_mid",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "dlg_left", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt1}", "set": {"F4_Modal.action": "Opt1"}},
+                        {"name": "dlg_right", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt2}", "set": {"F4_Modal.action": "Opt2"}}
+                      ]
+                    },
+                    {"name": "dlg_down", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt3}", "set": {"F4_Modal.action": "Opt3"}}
+                  ]
+                },
+                {
+                  "name": "PAGE_TERMINAL",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 6,
+                  "children": [
+                    {"name": "tm_body0", "kind": "Text", "style": "im_txt", "text": "{F4_Modal.body0}"},
+                    {"name": "tm_body1", "kind": "Text", "style": "im_dim", "text": "{F4_Modal.body1}"},
+                    {
+                      "name": "tm_grid1",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "tm_o0", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt0}", "bind_visible": "F4_Modal.left_count >= 1", "flags": ["Focus_First"], "set": {"F4_Modal.action": "Opt0"}},
+                        {"name": "tm_o1", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt1}", "bind_visible": "F4_Modal.left_count >= 2", "set": {"F4_Modal.action": "Opt1"}}
+                      ]
+                    },
+                    {
+                      "name": "tm_grid2",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "tm_o2", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt2}", "bind_visible": "F4_Modal.left_count >= 3", "set": {"F4_Modal.action": "Opt2"}},
+                        {"name": "tm_o3", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt3}", "bind_visible": "F4_Modal.left_count >= 4", "set": {"F4_Modal.action": "Opt3"}}
+                      ]
+                    },
+                    {
+                      "name": "tm_grid3",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "tm_o4", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt4}", "bind_visible": "F4_Modal.left_count >= 5", "set": {"F4_Modal.action": "Opt4"}},
+                        {"name": "tm_o5", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt5}", "bind_visible": "F4_Modal.left_count >= 6", "set": {"F4_Modal.action": "Opt5"}}
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "name": "PAGE_LOCKPICK",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 8,
+                  "children": [
+                    {"name": "lp_info", "kind": "Text", "style": "im_txt", "text": "{F4_Modal.body0}"},
+                    {"name": "lp_status", "kind": "Text", "style": "im_sub", "text": "{F4_Modal.body1}"},
+                    {"name": "lp_bar", "kind": "Progress", "style": "im_bar", "bind_value": "F4_Modal.progress"},
+                    {
+                      "name": "lp_ctrls",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "lp_l2", "kind": "Button", "style": "im_btn_c", "text": "<< -15", "set": {"F4_Modal.action": "Opt0"}},
+                        {"name": "lp_l1", "kind": "Button", "style": "im_btn_c", "text": "< -5", "set": {"F4_Modal.action": "Opt1"}},
+                        {"name": "lp_try", "kind": "Button", "style": "im_btn_c", "text": "[TURN LOCK]", "flags": ["Focus_First"], "set": {"F4_Modal.action": "Opt2"}},
+                        {"name": "lp_r1", "kind": "Button", "style": "im_btn_c", "text": "+5 >", "set": {"F4_Modal.action": "Opt3"}},
+                        {"name": "lp_r2", "kind": "Button", "style": "im_btn_c", "text": "+15 >>", "set": {"F4_Modal.action": "Opt4"}}
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "name": "PAGE_LEVELUP",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 6,
+                  "children": [
+                    {"name": "lu_info", "kind": "Text", "style": "im_txt", "text": "{F4_Modal.body0}"},
+                    {
+                      "name": "lu_row1",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "lu_0", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt0}", "flags": ["Focus_First"], "set": {"F4_Modal.action": "Opt0"}},
+                        {"name": "lu_1", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt1}", "set": {"F4_Modal.action": "Opt1"}}
+                      ]
+                    },
+                    {
+                      "name": "lu_row2",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "lu_2", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt2}", "set": {"F4_Modal.action": "Opt2"}},
+                        {"name": "lu_3", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt3}", "set": {"F4_Modal.action": "Opt3"}}
+                      ]
+                    },
+                    {
+                      "name": "lu_row3",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "lu_4", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt4}", "set": {"F4_Modal.action": "Opt4"}},
+                        {"name": "lu_5", "kind": "Button", "style": "im_btn", "text": "{F4_Modal.opt5}", "set": {"F4_Modal.action": "Opt5"}}
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "name": "PAGE_FAVORITES",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 6,
+                  "children": [
+                    {"name": "fv_info", "kind": "Text", "style": "im_dim", "text": "SELECT A QUICK SLOT TO EQUIP OR USE IMMEDIATELY"},
+                    {
+                      "name": "fv_row1",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "fv_0", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt0}", "bind_visible": "F4_Modal.left_count >= 1", "flags": ["Focus_First"], "set": {"F4_Modal.action": "Opt0"}},
+                        {"name": "fv_1", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt1}", "bind_visible": "F4_Modal.left_count >= 2", "set": {"F4_Modal.action": "Opt1"}}
+                      ]
+                    },
+                    {
+                      "name": "fv_row2",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "fv_2", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt2}", "bind_visible": "F4_Modal.left_count >= 3", "set": {"F4_Modal.action": "Opt2"}},
+                        {"name": "fv_3", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt3}", "bind_visible": "F4_Modal.left_count >= 4", "set": {"F4_Modal.action": "Opt3"}}
+                      ]
+                    },
+                    {
+                      "name": "fv_row3",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "fv_4", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt4}", "bind_visible": "F4_Modal.left_count >= 5", "set": {"F4_Modal.action": "Opt4"}},
+                        {"name": "fv_5", "kind": "Button", "style": "im_btn_c", "text": "{F4_Modal.opt5}", "bind_visible": "F4_Modal.left_count >= 6", "set": {"F4_Modal.action": "Opt5"}}
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "name": "PAGE_WAIT",
+                  "kind": "Box",
+                  "width": "grow",
+                  "direction": "column",
+                  "gap": 8,
+                  "children": [
+                    {"name": "wt_info", "kind": "Text", "style": "im_txt", "text": "{F4_Modal.body0}"},
+                    {"name": "wt_bar", "kind": "Progress", "style": "im_bar", "bind_value": "F4_Modal.progress"},
+                    {
+                      "name": "wt_row",
+                      "kind": "Box",
+                      "style": "im_row",
+                      "children": [
+                        {"name": "wt_m1", "kind": "Button", "style": "im_btn_c", "text": "-1 HOUR", "set": {"F4_Modal.action": "Opt0"}},
+                        {"name": "wt_p1", "kind": "Button", "style": "im_btn_c", "text": "+1 HOUR", "set": {"F4_Modal.action": "Opt1"}},
+                        {"name": "wt_p6", "kind": "Button", "style": "im_btn_c", "text": "+6 HOURS", "set": {"F4_Modal.action": "Opt2"}},
+                        {"name": "wt_go", "kind": "Button", "style": "im_btn_c", "text": "[WAIT / REST]", "flags": ["Focus_First"], "set": {"F4_Modal.action": "Opt3"}}
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {"name": "m_rule_bot", "kind": "Box", "style": "im_rule"},
+            {
+              "name": "m_footer",
+              "kind": "Box",
+              "style": "im_row",
+              "children": [
+                {"name": "m_status", "kind": "Text", "style": "im_dim", "text": "{F4_Modal.status}"},
+                {"name": "m_close", "kind": "Button", "style": "im_btn_c", "width": 150, "text": "[ESC] CLOSE", "set": {"F4_Modal.action": "Close"}}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1001,3 +1001,29 @@ test_phase3_combat_npc_navmesh_real :: proc(t: ^testing.T) {
 	fmt.printfln("PHASE 3 DECODERS + NAVM A* OK: weap=%d proj=%d expl=%d npc=%d outfit=%d fact=%d sndr=%d navm_waypoints=%d",
 		weap_ok, proj_ok, expl_ok, npc_ok, outfit_ok, fact_ok, sndr_ok, navm_path_len)
 }
+
+@(test)
+test_phase4_term_and_locks_real :: proc(t: ^testing.T) {
+	install := install_find("")
+	if install == "" {return}
+	defer delete(install)
+
+	esm_path := fmt.tprintf("%s/Data/Fallout4.esm", install)
+	esm, eok := esm_load_file(esm_path, lazy_cells = true)
+	testing.expect(t, eok, "failed to load Fallout4.esm")
+	if !eok {return}
+	defer esm_destroy(&esm)
+
+	scratch := make([dynamic]u8, 0, 8192, context.temp_allocator)
+	term_ok := 0
+	for rec in esm.records {
+		if rec.kind == TAG_TERM {
+			if td, ok := esm_decode_term(&esm, rec, &scratch, context.temp_allocator); ok && (td.item_count > 0 || td.header_id != 0 || td.welcome_id != 0) {
+				term_ok += 1
+				if term_ok >= 5 {break}
+			}
+		}
+	}
+	testing.expect(t, term_ok >= 3, "expected TERM records decoded")
+	fmt.printfln("PHASE 4 TERM DECODER OK: term=%d", term_ok)
+}

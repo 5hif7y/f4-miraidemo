@@ -103,6 +103,11 @@ TAG_INAM :: FourCC{'I', 'N', 'A', 'M'}
 TAG_XNAM :: FourCC{'X', 'N', 'A', 'M'}
 TAG_CRDT :: FourCC{'C', 'R', 'D', 'T'}
 TAG_ANAM :: FourCC{'A', 'N', 'A', 'M'}
+TAG_TERM :: FourCC{'T', 'E', 'R', 'M'}
+TAG_XLOC :: FourCC{'X', 'L', 'O', 'C'}
+TAG_ITXT :: FourCC{'I', 'T', 'X', 'T'}
+TAG_UNAM :: FourCC{'U', 'N', 'A', 'M'}
+TAG_WNAM :: FourCC{'W', 'N', 'A', 'M'}
 
 RECORD_FLAG_ESM        :: u32(0x0000_0001)
 RECORD_FLAG_ESL        :: u32(0x0000_0200)
@@ -157,6 +162,8 @@ Ref_Info :: struct {
 	xtel_door_id:     u32,
 	xtel_pos:         [3]f32,
 	xtel_rot:         [3]f32,
+	lock_level:       u8, // XLOC lock level (0=unlocked, 25=Novice, 50=Advanced, 75=Expert, 100=Master)
+	lock_key_id:      u32,
 }
 
 Land_Info :: struct {
@@ -403,6 +410,8 @@ parse_group_range :: proc(
 				ref_has_xtel := false
 				ref_xtel_door := u32(0)
 				ref_xtel_pos, ref_xtel_rot: [3]f32
+				ref_lock_level := u8(0)
+				ref_lock_key := u32(0)
 				has_data := false
 
 				for {
@@ -455,6 +464,11 @@ parse_group_range :: proc(
 							ref_xtel_pos = {get_f32le(sdata, 4), get_f32le(sdata, 8), get_f32le(sdata, 12)}
 							ref_xtel_rot = {get_f32le(sdata, 16), get_f32le(sdata, 20), get_f32le(sdata, 24)}
 							ref_has_xtel = ref_xtel_door != 0
+						}
+					case TAG_XLOC:
+						if tag == TAG_REFR && len(sdata) >= 8 {
+							ref_lock_level = sdata[0]
+							ref_lock_key = get_u32le(sdata, 4)
 						}
 					case TAG_DNAM:
 						if tag == TAG_WRLD && len(sdata) >= 8 {
@@ -510,6 +524,8 @@ parse_group_range :: proc(
 						xtel_door_id     = ref_xtel_door,
 						xtel_pos         = ref_xtel_pos,
 						xtel_rot         = ref_xtel_rot,
+						lock_level       = ref_lock_level,
+						lock_key_id      = ref_lock_key,
 					})
 					if cidx, cok := store.cell_by_id[cur_cell]; cok {
 						store.cells[cidx].ref_count += 1
@@ -1858,4 +1874,63 @@ esm_decode_sndr_path :: proc(
 		}
 	}
 	return "", false
+}
+
+Term_Item :: struct {
+	title_id:  u32,
+	title_txt: string,
+	body_id:   u32,
+	body_txt:  string,
+}
+
+Term_Data :: struct {
+	header_id:   u32,
+	header_txt:  string,
+	welcome_id:  u32,
+	welcome_txt: string,
+	item_count:  i32,
+	items:       [6]Term_Item,
+}
+
+// Decodes a Fallout 4 TERM record (NAM0 header, WNAM welcome text, ITXT/UNAM menu entries).
+esm_decode_term :: proc(
+	store: ^Form_Store,
+	rec: Form_Record,
+	scratch: ^[dynamic]u8,
+	allocator := context.temp_allocator,
+) -> (td: Term_Data, ok: bool) {
+	if rec.kind != TAG_TERM {return {}, false}
+	payload := esm_record_payload(store, rec, scratch) or_return
+	cur := subrecord_cursor(payload)
+	read_lstring :: proc(store: ^Form_Store, sdata: []u8, alloc: runtime.Allocator) -> (id: u32, txt: string) {
+		if store.localized && len(sdata) == 4 {
+			return get_u32le(sdata, 0), ""
+		}
+		return 0, strings.clone(cstr_slice(sdata), alloc)
+	}
+	for {
+		tag, sdata, sok := subrecord_next(&cur)
+		if !sok {break}
+		switch tag {
+		case TAG_NAM0:
+			td.header_id, td.header_txt = read_lstring(store, sdata, allocator)
+			ok = true
+		case TAG_WNAM:
+			td.welcome_id, td.welcome_txt = read_lstring(store, sdata, allocator)
+			ok = true
+		case TAG_ITXT:
+			if int(td.item_count) < len(td.items) {
+				td.items[td.item_count].title_id, td.items[td.item_count].title_txt = read_lstring(store, sdata, allocator)
+				td.item_count += 1
+				ok = true
+			}
+		case TAG_UNAM:
+			if td.item_count > 0 {
+				idx := td.item_count - 1
+				td.items[idx].body_id, td.items[idx].body_txt = read_lstring(store, sdata, allocator)
+				ok = true
+			}
+		}
+	}
+	return td, ok
 }

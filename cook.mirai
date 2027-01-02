@@ -1,3 +1,3 @@
 {
-  "roots": ["hud.ui", "menu.ui", "pipboy.ui"]
+  "roots": ["hud.ui", "menu.ui", "pipboy.ui", "ingame_menus.ui"]
 }

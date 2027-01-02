@@ -59,6 +59,7 @@ F4_PipBoy_Action :: enum u8 {
 	None,
 	Close,
 	UseStimpak,
+	OpenPerkChart,
 	UseItem0,
 	UseItem1,
 	UseItem2,
@@ -72,8 +73,12 @@ F4_PipBoy_Action :: enum u8 {
 	InvFilterArmo,
 	InvFilterAid,
 	InvFilterMisc,
+	InvFilterAmmo,
 	TravelCorvega,
 	TravelSanctuary,
+	TravelRedRocket,
+	TravelConcord,
+	TravelDiamondCity,
 	TravelVault111,
 	RadioDCR,
 	RadioClassical,
@@ -115,6 +120,8 @@ F4_PipBoy :: struct {
 	loc_text:     [48]u8  `mirai:"text"`,
 	time_text:    [32]u8  `mirai:"text"`,
 	special_text: [80]u8  `mirai:"text"`,
+	limbs_text:   [96]u8  `mirai:"text"`,
+	perks_text:   [96]u8  `mirai:"text"`,
 	gear_summary: [96]u8  `mirai:"text"`,
 	hp_text:      [24]u8  `mirai:"text"`,
 	ap_text:      [24]u8  `mirai:"text"`,
@@ -454,6 +461,7 @@ f4_ui_controller :: proc(
 	settings: ^render.Graphics_Settings,
 	menu: ^F4_Menu,
 	pipboy: ^F4_PipBoy,
+	modal: ^F4_Modal,
 	hud: ^F4_HUD,
 	actions: ^F4_Action_Queue,
 	players: ^core.Table(F4_Player),
@@ -546,6 +554,10 @@ f4_ui_controller :: proc(
 			menu.page = 0
 			switch_frontend_video(cache, menu, assets, 2)
 			start_main_theme(cache, m)
+		} else if modal != nil && modal.open {
+			modal.open = false
+			modal.kind = 0
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
 		} else if pipboy.open {
 			pipboy.open = false
 			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
@@ -567,8 +579,25 @@ f4_ui_controller :: proc(
 	// Tab toggles Pip-Boy (consume immediately in frame step so it works while paused!)
 	if actions != nil && actions.pipboy {
 		actions.pipboy = false
-		if !menu.open {
+		if !menu.open && (modal == nil || !modal.open) {
 			pipboy.open = !pipboy.open
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		}
+	}
+
+	// Quick modal hotkeys (T=Wait, B=Favorites, L=PerkChart)
+	if actions != nil && !menu.open && !pipboy.open && modal != nil {
+		if actions.open_wait {
+			actions.open_wait = false
+			if modal.open && modal.kind == i32(F4_Modal_Kind.Wait) {modal.open = false} else {modal_open_wait(cache, modal)}
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		} else if actions.open_favorites {
+			actions.open_favorites = false
+			if modal.open && modal.kind == i32(F4_Modal_Kind.Favorites) {modal.open = false} else {modal_open_favorites(cache, modal)}
+			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
+		} else if actions.open_perk_chart {
+			actions.open_perk_chart = false
+			if modal.open && modal.kind == i32(F4_Modal_Kind.LevelUp) {modal.open = false} else {modal_open_levelup(cache, modal)}
 			if m != nil && cache.sound_ui != {} {mixer.voice_play(m, cache.sound_ui)}
 		}
 	}
@@ -691,6 +720,9 @@ f4_ui_controller :: proc(
 		case .UseStimpak:
 			msg := rpg_use_stimpak(cache)
 			base.text_set(pipboy.status_msg[:], msg)
+		case .OpenPerkChart:
+			pipboy.open = false
+			modal_open_levelup(cache, modal)
 		case .UseItem0, .UseItem1, .UseItem2, .UseItem3, .UseItem4, .UseItem5:
 			slot := int(pact) - int(F4_PipBoy_Action.UseItem0)
 			if slot >= 0 && slot < 6 {
@@ -714,11 +746,22 @@ f4_ui_controller :: proc(
 			cache.rpg.inv_filter = 3; cache.rpg.inv_page = 0
 		case .InvFilterMisc:
 			cache.rpg.inv_filter = 4; cache.rpg.inv_page = 0
+		case .InvFilterAmmo:
+			cache.rpg.inv_filter = 5; cache.rpg.inv_page = 0
 		case .TravelCorvega:
 			fast_travel_to(cache, commands, players, "Corvega Assembly Plant", {-33534.6, 33284.5, 4769.1}, -9, 8, hud)
 			pipboy.open = false
 		case .TravelSanctuary:
 			fast_travel_to(cache, commands, players, "Sanctuary Hills", {-73000.0, 90000.0, 7400.0}, -18, 22, hud)
+			pipboy.open = false
+		case .TravelRedRocket:
+			fast_travel_to(cache, commands, players, "Red Rocket Truck Stop", {-59400.0, 79500.0, 6250.0}, -15, 19, hud)
+			pipboy.open = false
+		case .TravelConcord:
+			fast_travel_to(cache, commands, players, "Concord", {-47800.0, 65000.0, 5600.0}, -12, 15, hud)
+			pipboy.open = false
+		case .TravelDiamondCity:
+			fast_travel_to(cache, commands, players, "Diamond City", {-18500.0, -25500.0, 2100.0}, -5, -7, hud)
 			pipboy.open = false
 		case .TravelVault111:
 			fast_travel_to(cache, commands, players, "Vault 111 Exterior", {-84000.0, 95500.0, 9800.0}, -21, 23, hud)
@@ -751,7 +794,7 @@ f4_ui_controller :: proc(
 	}
 
 	if hud != nil {
-		hud.hide_hud = menu.open || pipboy.open
+		hud.hide_hud = menu.open || pipboy.open || (modal != nil && modal.open)
 		hud.pipboy_open = pipboy.open
 	}
 
@@ -769,6 +812,21 @@ f4_ui_controller :: proc(
 	base.text_set(pipboy.special_text[:], fmt.tprintf("S %.0f   P %.0f   E %.0f   C %.0f   I %.0f   A %.0f   L %.0f",
 		rpg_av_max(&cache.rpg, .Strength), rpg_av_max(&cache.rpg, .Perception), rpg_av_max(&cache.rpg, .Endurance),
 		rpg_av_max(&cache.rpg, .Charisma), rpg_av_max(&cache.rpg, .Intelligence), rpg_av_max(&cache.rpg, .Agility), rpg_av_max(&cache.rpg, .Luck)))
+	base.text_set(pipboy.limbs_text[:], fmt.tprintf("LIMBS: HD %.0f%%  TR %.0f%%  LA %.0f%%  RA %.0f%%  LL %.0f%%  RL %.0f%%",
+		rpg_av_current(&cache.rpg, .LimbHead), rpg_av_current(&cache.rpg, .LimbTorso),
+		rpg_av_current(&cache.rpg, .LimbLArm), rpg_av_current(&cache.rpg, .LimbRArm),
+		rpg_av_current(&cache.rpg, .LimbLLeg), rpg_av_current(&cache.rpg, .LimbRLeg)))
+	if len(cache.rpg.perks) > 0 {
+		psb := strings.builder_make(context.temp_allocator)
+		strings.write_string(&psb, "PERKS: ")
+		for pk, pi in cache.rpg.perks {
+			if pi > 0 {strings.write_string(&psb, ", ")}
+			strings.write_string(&psb, pk.name)
+		}
+		base.text_set(pipboy.perks_text[:], strings.to_string(psb))
+	} else {
+		base.text_set(pipboy.perks_text[:], fmt.tprintf("PERKS: NONE  |  PERK POINTS AVAILABLE: %d  (PRESS L)", cache.rpg.perk_points))
+	}
 	wpn_lbl := cache.equipped_weapon_name != "" ? strings.to_upper(cache.equipped_weapon_name, context.temp_allocator) : "UNARMED"
 	base.text_set(pipboy.gear_summary[:], fmt.tprintf("WEAPON: %s  |  WT %.1f/%.0f  |  FX %d",
 		wpn_lbl, cache.rpg.total_weight, rpg_av_max(&cache.rpg, .CarryWeight), len(cache.rpg.effects)))
@@ -814,7 +872,8 @@ f4_ui_controller :: proc(
 					case 1: ok_f = it.kind == port.TAG_WEAP
 					case 2: ok_f = it.kind == port.TAG_ARMO
 					case 3: ok_f = it.kind == port.TAG_ALCH
-					case 4: ok_f = it.kind == port.TAG_MISC || it.kind == port.TAG_AMMO
+					case 4: ok_f = it.kind == port.TAG_MISC
+					case 5: ok_f = it.kind == port.TAG_AMMO
 					}
 					if ok_f {append(&filtered, i32(idx))}
 				}
